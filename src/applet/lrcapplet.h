@@ -626,6 +626,8 @@ private:
     void applyMetadata(const QVariantMap &metadata);
     /// Asks MPRIS for Position, and interpolates from there.
     void requestPosition();
+    /// Forces an unthrottled MPRIS Position read that snaps without smoothing lag.
+    void requestFreshPosition();
     TrackMetadata currentTrackMetadata() const;
     void requestLyrics(bool restoreRememberedMatch = true);
     void startAutomaticLyrics(const TrackMetadata &meta);
@@ -770,6 +772,8 @@ private:
     QHash<QString, int> m_playerScores;
     /// Whether each player on the bus says it is playing right now.
     QHash<QString, bool> m_playerPlaying;
+    /// Normalized track signature per probed player to avoid proxy ping-pong on identical tracks.
+    QHash<QString, QString> m_playerTrackSignatures;
     /// Pending GetAll calls of probeCandidates().
     QList<QDBusPendingCallWatcher *> m_probeWatchers;
     QElapsedTimer m_candidatesTimer;
@@ -806,9 +810,15 @@ private:
     qint64 m_positionMs;
     qint64 m_positionBaseMs;
     qint64 m_lastAcceptedMprisPositionMs = 0;
+    qint64 m_lastRawMprisPositionUs = 0;
+    qint64 m_prevTrackLastPositionMs = 0;
+    qint64 m_prevTrackRemainingAtWrapMs = 0;
+    qint64 m_lastLookupDurationMs = 0;
     QElapsedTimer m_mprisMeasurementTimer;
     qint64 m_gaplessLeadMs = 0;
     double m_playbackRate = 1.0;
+    bool m_snapNextPositionFetch = false;
+    bool m_fastDriftCorrection = false;
     QElapsedTimer m_positionClock;
     qint64 currentClockElapsedMs() const
     {
@@ -882,6 +892,7 @@ private:
     };
     static ProjectedLine projectLineForSeparateRendering(const LyricLine &line);
     quint64 m_lyricsRevision = 0;
+    quint64 m_renderedLyricsRevision = 0;
     ProjectedLine m_cachedProjectedLine;
     int m_cachedProjectedLineIndex = -1;
     quint64 m_cachedProjectedRevision = 0;

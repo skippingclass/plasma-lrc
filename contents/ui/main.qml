@@ -78,6 +78,12 @@ PlasmoidItem {
     Connections {
         target: Plasmoid
 
+        function onLyricsChanged() {
+            if (!root.compactRepresentationItem) {
+                root.syncDisplayedState();
+            }
+        }
+
         function onLineIndexChanged() {
             if (!root.compactRepresentationItem) {
                 root.syncDisplayedState();
@@ -403,7 +409,8 @@ PlasmoidItem {
             return escapeHtml(lyricText);
         }
         if (Plasmoid.wordStyle === 4) {
-            const sungBoundary = Math.max(0, Math.min(root.sungEnd, lyricText.length));
+            const liveSungEnd = (Plasmoid.sungEnd !== undefined ? Plasmoid.sungEnd : (Plasmoid.wordEnd !== undefined ? Plasmoid.wordEnd : 0));
+            const sungBoundary = Math.max(0, Math.min(liveSungEnd, lyricText.length));
             const sung = "<font color=\"" + textColorHex + "\">" + escapeHtml(lyricText.substring(0, sungBoundary)) + "</font>";
             const rest = "<font color=\"" + grayColorHex + "\">" + escapeHtml(lyricText.substring(sungBoundary)) + "</font>";
             return sung + rest;
@@ -916,6 +923,16 @@ PlasmoidItem {
 
                 Connections {
                     target: Plasmoid
+
+                    function onLyricsChanged() {
+                        lineFadeAnim.stop();
+                        if (root.hasLyrics) {
+                            root.syncDisplayedState();
+                        } else {
+                            root.clearDisplayedState();
+                        }
+                        lyricLabel.opacity = 1.0;
+                    }
 
                     function onLineIndexChanged() {
                         if (Plasmoid.lineIndex < 0) {

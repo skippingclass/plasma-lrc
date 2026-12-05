@@ -3603,6 +3603,173 @@ public:
                   !mediaWidget.popupBlurBackground() && !mediaWidget.popupRoundedCorners());
         }
 
+        // Late-loaded lyrics sync, acoustic gapless chain, delayed duration, and proxy anti-ping-pong tests
+        {
+            LrcApplet syncFixWidget(nullptr, KPluginMetaData(), {});
+            auto *fakePipeProvider = new FakeSettingsProvider(QStringLiteral("fake-sync"));
+            fakePipeProvider->setParent(syncFixWidget.m_pipeline);
+            for (auto *source : syncFixWidget.m_pipeline->allProviders()) {
+                source->setEnabled(false);
+            }
+            syncFixWidget.m_pipeline->registerProvider(fakePipeProvider);
+            syncFixWidget.m_pipeline->setProviderOrder({fakePipeProvider->id()});
+
+            syncFixWidget.m_watchedService = QStringLiteral("org.mpris.MediaPlayer2.spotify");
+            syncFixWidget.m_player = QStringLiteral("spotify");
+            syncFixWidget.m_playing = true;
+            syncFixWidget.m_playingKnown = true;
+
+            // 1. Track 1 whose audio buffer already drained (currentPos > duration, remainingAtWrap == 0)
+            // must NOT impose a false 1000ms gapless delay onto Track 2.
+            const QVariantMap track1Meta = {
+                {QStringLiteral("xesam:title"), QStringLiteral("First Song")},
+                {QStringLiteral("xesam:artist"), QStringList{QStringLiteral("Artist A")}},
+                {QStringLiteral("mpris:length"), qint64(180000000)},
+                {QStringLiteral("mpris:trackid"), QStringLiteral("/com/spotify/track/1111111111111111111111")}
+            };
+            syncFixWidget.applyMetadata(track1Meta);
+            syncFixWidget.m_positionValid = true;
+            syncFixWidget.m_positionBaseMs = 180250;
+            syncFixWidget.m_positionClock.invalidate();
+            syncFixWidget.m_gaplessLeadMs = 0;
+            syncFixWidget.m_prevTrackNaturalEndTimer.start();
+            syncFixWidget.m_prevTrackRemainingAtWrapMs = 0;
+
+            const QVariantMap track2Meta = {
+                {QStringLiteral("xesam:title"), QStringLiteral("Second Song")},
+                {QStringLiteral("xesam:artist"), QStringList{QStringLiteral("Artist A")}},
+                {QStringLiteral("mpris:length"), qint64(200000000)},
+                {QStringLiteral("mpris:trackid"), QStringLiteral("/com/spotify/track/2222222222222222222222")}
+            };
+            syncFixWidget.applyMetadata(track2Meta);
+            check("sync-fix: drained previous track does not add false 1000ms gapless lead",
+                  syncFixWidget.m_gaplessLeadMs == 0, QString::number(syncFixWidget.m_gaplessLeadMs));
+
+            // 2. Consecutive gapless chain (Track 2 already had m_gaplessLeadMs = 1000ms; at raw 200000ms
+            // its acoustic position is 199000ms, leaving 1000ms of acoustic audio in the sink buffer).
+            syncFixWidget.m_positionValid = true;
+            syncFixWidget.m_positionBaseMs = 200000;
+            syncFixWidget.m_positionClock.invalidate();
+            syncFixWidget.m_gaplessLeadMs = 1000;
+            syncFixWidget.m_prevTrackNaturalEndTimer.invalidate();
+
+            const QVariantMap track3Meta = {
+                {QStringLiteral("xesam:title"), QStringLiteral("Third Song")},
+                {QStringLiteral("xesam:artist"), QStringList{QStringLiteral("Artist A")}},
+                {QStringLiteral("mpris:length"), qint64(190000000)},
+                {QStringLiteral("mpris:trackid"), QStringLiteral("/com/spotify/track/3333333333333333333333")}
+            };
+            syncFixWidget.applyMetadata(track3Meta);
+            check("sync-fix: consecutive gapless transition preserves acoustic 1000ms lead",
+                  syncFixWidget.m_gaplessLeadMs == 1000, QString::number(syncFixWidget.m_gaplessLeadMs));
+            check("sync-fix: prevTrackLastPositionMs recorded on track transition",
+                  syncFixWidget.m_prevTrackLastPositionMs == 200000);
+
+            // 3. Late-loaded lyrics & provisional Line -> Syllable upgrade on the same lineIndex (0),
+            // plus clearing stale previous-provider text if upgraded lyrics are in a gap/intro.
+            syncFixWidget.m_gaplessLeadMs = 0;
+            syncFixWidget.m_lyricOffset = 0;
+            syncFixWidget.m_positionValid = true;
+            syncFixWidget.m_positionBaseMs = 2090; // effective m_positionMs = 2000ms
+            syncFixWidget.m_positionClock.invalidate();
+
+            Lyrics provisionalLine;
+            provisionalLine.type = LyricsType::Line;
+            LyricLine prov0;
+            prov0.text = QStringLiteral("Yeah I know");
+            prov0.startMs = 500;
+            prov0.endMs = 4000;
+            provisionalLine.lines = {prov0};
+
+            const quint64 gen3 = syncFixWidget.m_lookupGeneration;
+            syncFixWidget.onPipelineResolved(gen3, provisionalLine, QStringLiteral("lrclib"));
+            check("sync-fix: provisional line active at index 0",
+                  syncFixWidget.lineIndex() == 0 && syncFixWidget.text() == QStringLiteral("Yeah I know") && !syncFixWidget.isWordSynced());
+            check("sync-fix: resolving lyrics arms snapNextPositionFetch",
+                  syncFixWidget.m_snapNextPositionFetch);
+
+            Lyrics upgradedSyllable;
+            upgradedSyllable.type = LyricsType::Syllable;
+            LyricLine syl0;
+            syl0.text = QStringLiteral("Yeah, I know");
+            syl0.startMs = 500;
+            syl0.endMs = 4000;
+            LyricWord sw0; sw0.text = QStringLiteral("Yeah,"); sw0.startMs = 500; sw0.endMs = 1200; sw0.textStart = 0; sw0.textEnd = 5; sw0.groupStart = 0; sw0.groupEnd = 5;
+            LyricWord sw1; sw1.text = QStringLiteral("I"); sw1.startMs = 1500; sw1.endMs = 2500; sw1.textStart = 6; sw1.textEnd = 7; sw1.groupStart = 6; sw1.groupEnd = 7;
+            LyricWord sw2; sw2.text = QStringLiteral("know"); sw2.startMs = 2600; sw2.endMs = 3800; sw2.textStart = 8; sw2.textEnd = 12; sw2.groupStart = 8; sw2.groupEnd = 12;
+            syl0.words = {sw0, sw1, sw2};
+            upgradedSyllable.lines = {syl0};
+
+            int sameIndexLineSignals = 0;
+            QMetaObject::Connection lineSigConn = QObject::connect(&syncFixWidget, &LrcApplet::lineIndexChanged, [&] {
+                ++sameIndexLineSignals;
+            });
+            syncFixWidget.m_snapNextPositionFetch = false;
+            syncFixWidget.onPipelineResolved(gen3, upgradedSyllable, QStringLiteral("lrcred"));
+            QObject::disconnect(lineSigConn);
+
+            check("sync-fix: syllable upgrade on same lineIndex emits lineIndexChanged and updates text/word",
+                  sameIndexLineSignals == 1
+                      && syncFixWidget.isWordSynced()
+                      && syncFixWidget.text() == QStringLiteral("Yeah, I know")
+                      && syncFixWidget.word() == QStringLiteral("I")
+                      && syncFixWidget.m_snapNextPositionFetch);
+
+            // Replace with lyrics where 2000ms falls inside an inter-line gap (0..1000ms, 3200..5000ms):
+            // must NOT hold the previous provider's "Yeah, I know" text across the gap!
+            Lyrics gapReplacement;
+            gapReplacement.type = LyricsType::Syllable;
+            LyricLine g0; g0.text = QStringLiteral("Early line"); g0.startMs = 0; g0.endMs = 1000;
+            LyricLine g1; g1.text = QStringLiteral("Later line"); g1.startMs = 3200; g1.endMs = 5000;
+            gapReplacement.lines = {g0, g1};
+            syncFixWidget.m_lookupGeneration = ++syncFixWidget.m_candidateLookupGeneration;
+            syncFixWidget.onCandidateLyricsLoaded(gapReplacement, fakePipeProvider->id(), QStringLiteral("cand-gap"));
+            check("sync-fix: new lyrics revision in short gap clears previous provider text immediately",
+                  syncFixWidget.text().isEmpty() && syncFixWidget.lineIndex() == -1 && !syncFixWidget.isActive());
+
+            // 4. Delayed mpris:length update on the same track restarts in-flight lookup with real duration
+            syncFixWidget.resetManualMatch();
+            const QVariantMap zeroLenMeta = {
+                {QStringLiteral("xesam:title"), QStringLiteral("Delayed Duration Song")},
+                {QStringLiteral("xesam:artist"), QStringList{QStringLiteral("Browser Artist")}},
+                {QStringLiteral("mpris:length"), qint64(0)},
+                {QStringLiteral("mpris:trackid"), QStringLiteral("/org/chromium/MediaPlayer2/Track99")}
+            };
+            syncFixWidget.applyMetadata(zeroLenMeta);
+            const int callsAtZeroDuration = fakePipeProvider->requestCalls;
+            check("sync-fix: initial lookup recorded 0ms duration",
+                  fakePipeProvider->lastMeta.durationMs == 0);
+
+            QVariantMap realLenMeta = zeroLenMeta;
+            realLenMeta.insert(QStringLiteral("mpris:length"), qint64(185000000));
+            syncFixWidget.applyMetadata(realLenMeta);
+            check("sync-fix: delayed mpris:length arrival re-requests lyrics with real duration",
+                  fakePipeProvider->requestCalls == callsAtZeroDuration + 1
+                      && fakePipeProvider->lastMeta.durationMs == 185000);
+
+            // 5. Proxy anti-ping-pong: playerctld and spotify mirroring the exact same track
+            syncFixWidget.m_player = QStringLiteral("playerctld");
+            syncFixWidget.m_watchedService = QStringLiteral("org.mpris.MediaPlayer2.playerctld");
+            syncFixWidget.m_playing = true;
+            syncFixWidget.m_playingKnown = true;
+            syncFixWidget.m_trackTitle = QStringLiteral("breesh breesh");
+            syncFixWidget.m_trackArtist = QStringLiteral("Nettspend");
+            syncFixWidget.m_spotifyTrackId = QStringLiteral("3n3Ppam7vgaVa1iaRUc9Lp");
+            syncFixWidget.m_candidates = {QStringLiteral("playerctld"), QStringLiteral("spotify")};
+            syncFixWidget.m_busPlayers = syncFixWidget.m_candidates;
+            syncFixWidget.m_playerPlaying = {{QStringLiteral("playerctld"), true}, {QStringLiteral("spotify"), true}};
+            syncFixWidget.m_playerScores = {{QStringLiteral("playerctld"), 3}, {QStringLiteral("spotify"), 13}};
+            syncFixWidget.m_playerTrackSignatures = {
+                {QStringLiteral("playerctld"), QStringLiteral("sp:3n3Ppam7vgaVa1iaRUc9Lp")},
+                {QStringLiteral("spotify"), QStringLiteral("sp:3n3Ppam7vgaVa1iaRUc9Lp")}
+            };
+            syncFixWidget.sortCandidatesByScore();
+            check("sync-fix: proxy mirroring same track does not reset watched player mid-playback",
+                  syncFixWidget.player() == QStringLiteral("playerctld")
+                      && syncFixWidget.m_watchedService == QStringLiteral("org.mpris.MediaPlayer2.playerctld")
+                      && syncFixWidget.trackTitle() == QStringLiteral("breesh breesh"));
+        }
+
         widget.m_watchedService.clear();
         return failures ? 1 : 0;
     }

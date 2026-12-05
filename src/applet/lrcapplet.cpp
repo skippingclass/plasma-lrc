@@ -1002,9 +1002,17 @@ void LrcApplet::onProcessFinished()
         ++m_lyricsRevision;
         m_fromSpicy = false;
         m_wordSynced = false;
-        m_lineIndex = -1;
+        m_wordCursor = 0;
         m_lyricsLookupDone = true;
         cancelProcess();
+        requestFreshPosition();
+        if (m_pauseHidden || !m_positionValid) {
+            setLineIndex(-1);
+            clearWordHighlight();
+            clearBacking();
+            setText(QString());
+            setActive(false);
+        }
         if (m_pauseHidden) {
             m_wordTimer.stop();
         } else {
@@ -1191,6 +1199,7 @@ void LrcApplet::clearRenderedLyrics()
     m_lyrics = Lyrics();
     m_activeProviderId.clear();
     ++m_lyricsRevision;
+    m_renderedLyricsRevision = 0;
     m_cachedProjectedRevision = 0;
     m_cachedProjectedLineIndex = -1;
     m_cachedProjectedLine = ProjectedLine();
@@ -1227,9 +1236,17 @@ void LrcApplet::resetTrackPosition(bool isTrackTransition)
         delete m_positionWatcher;
         m_positionWatcher = nullptr;
     }
+    m_prevTrackLastPositionMs = (isTrackTransition && m_positionValid)
+        ? qMax(0LL, m_positionBaseMs + currentClockElapsedMs())
+        : 0LL;
     m_positionMs = 0;
     m_positionBaseMs = 0;
     m_lastAcceptedMprisPositionMs = 0;
+    m_lastRawMprisPositionUs = 0;
+    m_prevTrackRemainingAtWrapMs = 0;
+    m_lastLookupDurationMs = 0;
+    m_snapNextPositionFetch = false;
+    m_fastDriftCorrection = false;
     m_mprisMeasurementTimer.invalidate();
     m_lastSearchRawMeta = TrackMetadata();
     m_lastSearchNormalizedMeta = TrackMetadata();
@@ -1301,7 +1318,11 @@ bool LrcApplet::restoreSyncState(const QString &rawTrackId, const QString &title
     }
 
     const QString savedService = obj.value(QStringLiteral("service")).toString();
-    if (savedService != m_watchedService) {
+    const bool compatibleSpotifyProxy = (savedService.contains(QLatin1String("spotify"), Qt::CaseInsensitive)
+                                         || savedService.contains(QLatin1String("playerctld"), Qt::CaseInsensitive))
+        && (m_watchedService.contains(QLatin1String("spotify"), Qt::CaseInsensitive)
+            || m_watchedService.contains(QLatin1String("playerctld"), Qt::CaseInsensitive));
+    if (savedService != m_watchedService && !compatibleSpotifyProxy) {
         return false;
     }
 
@@ -1332,8 +1353,9 @@ bool LrcApplet::restoreSyncState(const QString &rawTrackId, const QString &title
     // Different track: check if the previous track naturally finished while plasmashell was restarting!
     const qint64 savedLengthMs = obj.value(QStringLiteral("lengthMs")).toVariant().toLongLong();
     const qint64 savedPosMs = obj.value(QStringLiteral("positionMs")).toVariant().toLongLong();
+    const qint64 savedLeadMs = qMax(0LL, obj.value(QStringLiteral("gaplessLeadMs")).toVariant().toLongLong());
     if (savedLengthMs > 0 && savedPosMs >= 0) {
-        const qint64 estimatedOldPosMs = savedPosMs + wallElapsedMs;
+        const qint64 estimatedOldPosMs = (savedPosMs - savedLeadMs) + wallElapsedMs;
         const qint64 oldRemainingMs = savedLengthMs - estimatedOldPosMs;
         if (oldRemainingMs > 0 && oldRemainingMs <= 2500) {
             if (outGaplessLeadMs) {
@@ -1576,7 +1598,7 @@ qint64 LrcApplet::playbackPositionMs() const
     if (!m_positionValid) {
         return 0;
     }
-    qint64 pos = m_positionBaseMs + currentClockElapsedMs();
+    qint64 pos = m_positionBaseMs + currentClockElapsedMs() - m_gaplessLeadMs;
     if (pos < 0) {
         pos = 0;
     }
@@ -1597,9 +1619,7 @@ void LrcApplet::syncPosition()
     if (m_watchedService.isEmpty()) {
         return;
     }
-    m_positionRetries.invalidate();
-    m_positionChecks.invalidate();
-    requestPosition();
+    requestFreshPosition();
 }
 
 void LrcApplet::seekToPosition(qint64 positionMs)
@@ -1613,7 +1633,7 @@ void LrcApplet::seekToPosition(qint64 positionMs)
         targetMs = qMin(targetMs, durationMs);
     }
 
-    const qint64 previousMs = playbackPositionMs();
+    const qint64 rawPreviousMs = m_positionValid ? qMax<qint64>(0, m_positionBaseMs + currentClockElapsedMs()) : 0;
     const qint64 targetUs = targetMs * 1000;
 
     if (isValidDbusObjectPath(m_mprisTrackId)) {
@@ -1622,7 +1642,7 @@ void LrcApplet::seekToPosition(qint64 positionMs)
         msg << QVariant::fromValue(QDBusObjectPath(m_mprisTrackId)) << targetUs;
         QDBusConnection::sessionBus().send(msg);
     } else {
-        const qint64 offsetUs = (targetMs - previousMs) * 1000;
+        const qint64 offsetUs = (targetMs - rawPreviousMs) * 1000;
         QDBusMessage msg = QDBusMessage::createMethodCall(
             m_watchedService, s_playerPath, s_playerInterface, QStringLiteral("Seek"));
         msg << offsetUs;
@@ -1630,9 +1650,13 @@ void LrcApplet::seekToPosition(qint64 positionMs)
     }
 
     m_gaplessLeadMs = 0;
+    m_snapNextPositionFetch = false;
+    m_fastDriftCorrection = false;
     m_recentSeekTimer.start();
     m_prevTrackNaturalEndTimer.invalidate();
+    m_prevTrackRemainingAtWrapMs = 0;
     m_lastAcceptedMprisPositionMs = targetMs;
+    m_lastRawMprisPositionUs = targetUs;
     m_mprisMeasurementTimer.start();
     m_positionBaseMs = targetMs;
     m_positionValid = true;
@@ -1970,22 +1994,28 @@ void LrcApplet::restoreCurrentLyrics()
         m_discardedFromSpicy = false;
         m_lyricsLookupDone = true;
         m_wordSynced = (m_lyrics.type == LyricsType::Syllable);
-        m_lineIndex = -1;
         m_wordCursor = 0;
-        clearWordHighlight();
-        clearBacking();
 
         if (m_fromSpicy && m_lyrics.validUntilMs > 0) {
             m_expiryGeneration = m_lookupGeneration;
             m_expiryRetryCount = 0;
             armExpiryTimer();
         }
-        if (m_playing && !m_pauseHidden) {
-            m_wordTimer.start(kWordTickMs);
+        requestFreshPosition();
+        if (m_pauseHidden || !m_positionValid) {
+            setLineIndex(-1);
+            clearWordHighlight();
+            clearBacking();
+            setText(QString());
+            setActive(false);
         }
-        requestPosition();
+        if (m_pauseHidden) {
+            m_wordTimer.stop();
+        } else {
+            m_wordTimer.start(m_playing ? kWordTickMs : kIdleTickMs);
+            updateWord();
+        }
         Q_EMIT lyricsChanged();
-        updateWord();
     } else {
         resetManualMatch();
         m_lyricsLookupDone = false;
@@ -2046,7 +2076,10 @@ void LrcApplet::applyMetadata(const QVariantMap &metadata)
         }
         qint64 gaplessLead = 0;
         const bool isWebSession = looksLikeWebPageSession(rawTrackId, m_player);
-        const bool isSpotifyPlayer = !isWebSession && (isSpotify() || !trackId.isEmpty());
+        const bool isSpotifyPlayer = !isWebSession
+            && (m_player.contains(QLatin1String("spotify"), Qt::CaseInsensitive)
+                || m_watchedService.contains(QLatin1String("spotify"), Qt::CaseInsensitive)
+                || !trackId.isEmpty());
 
         if (!hadPreviousTrack) {
             if (isSpotifyPlayer) {
@@ -2057,19 +2090,16 @@ void LrcApplet::applyMetadata(const QVariantMap &metadata)
             if (!recentManualSeek) {
                 const bool naturalEndJustDetected = m_prevTrackNaturalEndTimer.isValid()
                     && m_prevTrackNaturalEndTimer.elapsed() <= 2000;
-                bool nearEnd = false;
-                qint64 remainingMs = 0;
-                if (m_positionValid && m_trackLengthUs > 0) {
+                qint64 acousticRemainingMs = 0;
+                if (naturalEndJustDetected) {
+                    acousticRemainingMs = m_prevTrackRemainingAtWrapMs - m_prevTrackNaturalEndTimer.elapsed();
+                } else if (m_positionValid && m_trackLengthUs > 0) {
                     const qint64 currentPos = m_positionBaseMs + currentClockElapsedMs();
-                    remainingMs = (m_trackLengthUs / 1000) - currentPos;
-                    nearEnd = (remainingMs > 0 && remainingMs <= 2500);
+                    const qint64 acousticPos = currentPos - m_gaplessLeadMs;
+                    acousticRemainingMs = (m_trackLengthUs / 1000) - acousticPos;
                 }
-                if (naturalEndJustDetected || nearEnd) {
-                    if (remainingMs > 0) {
-                        gaplessLead = qMin(remainingMs, kSpotifyGaplessLeadMs);
-                    } else if (naturalEndJustDetected) {
-                        gaplessLead = kSpotifyGaplessLeadMs;
-                    }
+                if (acousticRemainingMs > 0 && acousticRemainingMs <= 2500) {
+                    gaplessLead = qMin(acousticRemainingMs, kSpotifyGaplessLeadMs);
                 }
             }
         }
@@ -2116,6 +2146,8 @@ void LrcApplet::applyMetadata(const QVariantMap &metadata)
         requestPosition();
         requestLyrics();
     } else {
+        const qint64 prevDurationMs = m_trackLengthUs > 0 ? (m_trackLengthUs / 1000) : 0;
+        const qint64 newDurationMs = lengthUs > 0 ? (lengthUs / 1000) : 0;
         const bool hadDuration = m_trackLengthUs > 0;
         const bool detailsChanged = (m_trackAlbum != album || m_artUrl != artUrl || m_trackLengthUs != lengthUs);
         const bool trackInfoUnchanged = (m_trackInfo == trackInfo);
@@ -2130,14 +2162,25 @@ void LrcApplet::applyMetadata(const QVariantMap &metadata)
         if (hadDuration != (m_trackLengthUs > 0)) {
             Q_EMIT playerControlsChanged();
         }
-        if (updateSongContext()) {
-            if (!m_manualCandidateSelected
-                && (m_candidateController->isRestoringMatch() || !m_savedCandidateId.isEmpty() || hasImportedLyrics())) {
-                m_lyricsLookupDone = false;
-                requestLyrics();
-            } else {
-                updateWord();
+        const bool songContextChanged = updateSongContext();
+        const bool durationNewlyKnownOrShifted = newDurationMs > 0
+            && (prevDurationMs <= 0 || qAbs(newDurationMs - prevDurationMs) >= 2000)
+            && qAbs(newDurationMs - m_lastLookupDurationMs) >= 2000;
+        const bool loadedLyricsMismatchDuration = m_lyrics.isUsable()
+            && m_lastLookupDurationMs <= 0
+            && !m_lyrics.lines.isEmpty()
+            && m_lyrics.lines.last().startMs > newDurationMs + 4000;
+        if (!m_manualCandidateSelected && !m_lyricsDiscarded && !isCurrentTrackBlacklisted()
+            && ((songContextChanged
+                 && (m_candidateController->isRestoringMatch() || !m_savedCandidateId.isEmpty() || hasImportedLyrics()))
+                || (durationNewlyKnownOrShifted && (!m_lyrics.isUsable() || loadedLyricsMismatchDuration)))) {
+            if (loadedLyricsMismatchDuration) {
+                clearRenderedLyrics();
             }
+            m_lyricsLookupDone = false;
+            requestLyrics();
+        } else if (songContextChanged) {
+            updateWord();
         }
         if (!m_lyrics.isUsable() && !m_lyricsLookupDone && !m_fetchingFromSpicy && !m_fetchingLrc) {
             requestLyrics();
@@ -2167,6 +2210,7 @@ void LrcApplet::requestLyrics(bool restoreRememberedMatch)
     cancelProcess();
     m_pipeline->cancel();
     const TrackMetadata meta = currentTrackMetadata();
+    m_lastLookupDurationMs = meta.durationMs;
 
     m_lastSearchRawMeta = meta;
     m_lastSearchNormalizedMeta = meta;
@@ -2237,9 +2281,7 @@ void LrcApplet::onPipelineResolved(quint64 generation, const Lyrics &lyrics, con
     m_lyrics = lyrics;
     ++m_lyricsRevision;
     m_wordSynced = (lyrics.type == LyricsType::Syllable);
-    m_lineIndex = -1;
     m_wordCursor = 0;
-    clearWordHighlight();
 
     if (m_fromSpicy) {
         m_expiryGeneration = m_lookupGeneration;
@@ -2253,7 +2295,14 @@ void LrcApplet::onPipelineResolved(quint64 generation, const Lyrics &lyrics, con
         m_expiryTimer.stop();
     }
 
-    requestPosition();
+    requestFreshPosition();
+    if (m_pauseHidden || !m_positionValid) {
+        setLineIndex(-1);
+        clearWordHighlight();
+        clearBacking();
+        setText(QString());
+        setActive(false);
+    }
     if (m_pauseHidden) {
         m_wordTimer.stop();
     } else {
@@ -2520,16 +2569,21 @@ void LrcApplet::onSpicyLoaded(const QString &trackId, const Lyrics &lyrics)
     ++m_lyricsRevision;
     m_fromSpicy = true;
     m_wordSynced = lyrics.type == LyricsType::Syllable;
-    m_lineIndex = -1;
     m_wordCursor = 0;
-    clearWordHighlight();
 
     m_expiryGeneration = m_lookupGeneration;
     m_expiryRetryCount = 0;
 
     armExpiryTimer();
 
-    requestPosition();
+    requestFreshPosition();
+    if (m_pauseHidden || !m_positionValid) {
+        setLineIndex(-1);
+        clearWordHighlight();
+        clearBacking();
+        setText(QString());
+        setActive(false);
+    }
     if (m_pauseHidden) {
         m_wordTimer.stop();
     } else {
@@ -2574,16 +2628,21 @@ void LrcApplet::onLrclibLoaded(const QString &key, const Lyrics &lyrics)
     ++m_lyricsRevision;
     m_fromSpicy = false;
     m_wordSynced = false;
-    m_lineIndex = -1;
     m_wordCursor = 0;
-    clearWordHighlight();
 
     if (!m_available) {
         setAvailable(true);
         setError(QString());
     }
 
-    requestPosition();
+    requestFreshPosition();
+    if (m_pauseHidden || !m_positionValid) {
+        setLineIndex(-1);
+        clearWordHighlight();
+        clearBacking();
+        setText(QString());
+        setActive(false);
+    }
     if (m_pauseHidden) {
         m_wordTimer.stop();
     } else {
@@ -2637,6 +2696,18 @@ void LrcApplet::requestPosition()
     connect(m_positionWatcher, &QDBusPendingCallWatcher::finished, this, &LrcApplet::onPositionFetched);
 }
 
+void LrcApplet::requestFreshPosition()
+{
+    m_snapNextPositionFetch = true;
+    m_positionRetries.invalidate();
+    m_positionChecks.invalidate();
+    if (m_positionWatcher && m_positionFetchTimer.isValid() && m_positionFetchTimer.elapsed() > 100) {
+        delete m_positionWatcher;
+        m_positionWatcher = nullptr;
+    }
+    requestPosition();
+}
+
 void LrcApplet::onPositionFetched()
 {
     QDBusPendingCallWatcher *watcher = m_positionWatcher;
@@ -2660,16 +2731,21 @@ void LrcApplet::onPositionFetched()
     }
 
     const qint64 rttMs = m_positionFetchTimer.isValid() ? m_positionFetchTimer.elapsed() : 0;
-    const qint64 rttComp = m_playing ? qBound(0LL, rttMs / 2, 50LL) : 0LL;
+    const qint64 rttComp = (m_playing && positionUs > 0) ? qBound(0LL, rttMs / 2, 50LL) : 0LL;
     const qint64 reportedMs = (positionUs / 1000) + rttComp;
 
-    // Single unified stale-position guard after track change:
+    // Stale-position guard after track change:
     // 1) reportedMs exceeds the new track's length by > 1s, OR
-    // 2) track just transitioned and player playhead hasn't reset to the start (< 2.5s) yet.
+    // 2) track just transitioned and reportedMs is still near the previous track's playhead (> 2.5s).
+    // If reportedMs > 2.5s is far from the previous track's position (e.g. Metadata arrived late
+    // or user started mid-track), accept immediately instead of freezing sync for 800ms.
     const bool exceedsDuration = (m_trackLengthUs > 0 && reportedMs > (m_trackLengthUs / 1000) + 1000);
-    const bool staleAfterTrackChange = (m_trackJustChanged && reportedMs > 2500);
+    const bool nearPrevTrackPos = (m_prevTrackLastPositionMs <= 0)
+        || (qAbs(reportedMs - m_prevTrackLastPositionMs) <= 3500);
+    const bool staleAfterTrackChange = (m_trackJustChanged && reportedMs > 2500 && nearPrevTrackPos);
     if (exceedsDuration || staleAfterTrackChange) {
-        if (++m_trackChangeRetries <= 16) {
+        const int maxRetries = exceedsDuration ? 10 : 6;
+        if (++m_trackChangeRetries <= maxRetries) {
             QTimer::singleShot(50, this, [this] {
                 m_positionRetries.invalidate();
                 requestPosition();
@@ -2679,6 +2755,8 @@ void LrcApplet::onPositionFetched()
         // Retries exhausted (e.g. user genuinely started or seeked mid-track):
         // clear gapless lead since we are not at the gapless transition boundary.
         m_gaplessLeadMs = 0;
+    } else if (m_trackJustChanged && reportedMs > 2500) {
+        m_gaplessLeadMs = 0;
     }
 
     // Guard against the race where Spotify's audio thread resets Position to ~0ms
@@ -2686,11 +2764,13 @@ void LrcApplet::onPositionFetched()
     // for the next track arrives on D-Bus.
     if (!m_trackJustChanged && m_playing && m_positionValid && m_trackLengthUs > 0) {
         const qint64 expected = m_positionBaseMs + currentClockElapsedMs();
-        const qint64 remainingMs = (m_trackLengthUs / 1000) - expected;
+        const qint64 acousticExpected = expected - m_gaplessLeadMs;
+        const qint64 remainingMs = (m_trackLengthUs / 1000) - acousticExpected;
         const bool recentSeek = m_recentSeekTimer.isValid() && m_recentSeekTimer.elapsed() < 500;
-        if (!recentSeek && remainingMs >= -5000 && remainingMs <= 3500 && reportedMs < 2000 && expected > 5000) {
+        if (!recentSeek && remainingMs >= -5000 && remainingMs <= 3500 && reportedMs < 2000 && acousticExpected > 5000) {
             if (!m_prevTrackNaturalEndTimer.isValid()) {
                 m_prevTrackNaturalEndTimer.start();
+                m_prevTrackRemainingAtWrapMs = qMax(0LL, remainingMs);
             }
             // Wait up to 250ms for PropertiesChanged(Metadata) of the next track to arrive
             // before accepting the wrapped 0ms playhead (in case of Repeat-One).
@@ -2704,15 +2784,18 @@ void LrcApplet::onPositionFetched()
             // If Metadata never followed, only an enabled repeat at the actual
             // end boundary can justify a same-track gapless compensation.
             m_prevTrackNaturalEndTimer.invalidate();
+            m_prevTrackRemainingAtWrapMs = 0;
             if (m_repeatTrack && remainingMs <= 250) {
                 m_lastAcceptedMprisPositionMs = reportedMs;
+                m_lastRawMprisPositionUs = positionUs;
                 m_mprisMeasurementTimer.start();
                 m_gaplessLeadMs = isSpotify() ? kSpotifyGaplessLeadMs : 0;
                 m_positionBaseMs = reportedMs;
                 m_positionClock.start();
                 m_positionValid = true;
                 m_zeroPositionPolls = 0;
-                m_lineIndex = -1;
+                m_fastDriftCorrection = false;
+                setLineIndex(-1);
                 m_wordCursor = 0;
                 clearWordHighlight();
                 m_positionRetries.start();
@@ -2728,21 +2811,20 @@ void LrcApplet::onPositionFetched()
         }
     }
 
-    // Spotify buffering / loading detection:
-    // In Spotify's MPRIS implementation, Position is extrapolated as:
-    //   pos_ms = state->position_as_of_timestamp_ms + (now - state->timestamp_ms) * state->playback_speed
-    // While a newly started, skipped, or Autoplay track is buffering, PlaybackStatus is "Playing",
-    // position_as_of_timestamp_ms == 0, and playback_speed == 0.0f, so Get("Position") returns
-    // exact 0 (positionUs == 0) for 150-2500ms without emitting Seeked when playback_speed becomes 1.0f.
-    // By contrast, a true gapless transition already pre-buffered the track in RAM and has positionUs > 0.
-    if (m_playing && isSpotify() && positionUs == 0 && m_positionBaseMs == 0) {
+    // Stream startup / buffering detection at Position == 0 across all players:
+    // While a newly started, skipped, or Autoplay stream is buffering, PlaybackStatus is "Playing"
+    // while Get("Position") stays at exact 0 (positionUs == 0) for 150ms..several seconds without
+    // emitting Seeked when audio actually starts. Holding m_positionClock invalid until positionUs > 0
+    // prevents the local clock from racing ahead of buffered audio.
+    if (m_playing && positionUs == 0 && m_positionBaseMs == 0) {
         ++m_zeroPositionPolls;
         if (m_zeroPositionPolls >= 3) {
-            // Stationary at 0 for >= 120ms: track is buffering from 0, NOT playing from gapless pre-buffer.
+            // Stationary at 0 for >= 120ms: stream is buffering from 0, NOT playing from gapless pre-buffer.
             m_gaplessLeadMs = 0;
         }
-        if (m_zeroPositionPolls <= 45) {
+        if (m_zeroPositionPolls <= 120) {
             m_lastAcceptedMprisPositionMs = 0;
+            m_lastRawMprisPositionUs = 0;
             m_mprisMeasurementTimer.start();
             const bool wasInvalidZero = !m_positionValid;
             m_positionBaseMs = 0;
@@ -2758,7 +2840,8 @@ void LrcApplet::onPositionFetched()
             if (m_lyrics.isUsable() && !m_pauseHidden) {
                 updateWord();
             }
-            QTimer::singleShot(60, this, [this] {
+            const int retryDelayMs = (m_zeroPositionPolls <= 25) ? 55 : 150;
+            QTimer::singleShot(retryDelayMs, this, [this] {
                 if (m_playing && m_positionBaseMs == 0) {
                     m_positionRetries.invalidate();
                     requestPosition();
@@ -2769,7 +2852,39 @@ void LrcApplet::onPositionFetched()
     }
     m_zeroPositionPolls = 0;
 
+    // Early-track non-zero buffering stall guard (e.g. decoder output 1 initial frame at ~20ms then stalled):
+    if (m_playing && m_positionValid && positionUs > 0 && positionUs < 3000000
+        && m_lastRawMprisPositionUs > 0 && m_mprisMeasurementTimer.isValid()) {
+        const qint64 wallElapsedMs = m_mprisMeasurementTimer.elapsed();
+        const qint64 rawDeltaUs = positionUs - m_lastRawMprisPositionUs;
+        if (wallElapsedMs >= 160 && rawDeltaUs >= 0 && rawDeltaUs <= 5000) {
+            m_gaplessLeadMs = 0;
+            m_snapNextPositionFetch = true;
+            m_fastDriftCorrection = false;
+            m_lastAcceptedMprisPositionMs = positionUs / 1000;
+            m_lastRawMprisPositionUs = positionUs;
+            m_mprisMeasurementTimer.start();
+            m_positionBaseMs = positionUs / 1000;
+            m_positionClock.invalidate();
+            m_positionRetries.start();
+            m_positionChecks.start();
+            Q_EMIT playbackPositionChanged();
+            if (m_lyrics.isUsable() && !m_pauseHidden) {
+                updateWord();
+            }
+            QTimer::singleShot(60, this, [this] {
+                if (m_playing && !m_positionClock.isValid()) {
+                    m_positionRetries.invalidate();
+                    requestPosition();
+                }
+            });
+            return;
+        }
+    }
+
     const bool wasInvalid = !m_positionValid;
+    const bool forceSnap = m_snapNextPositionFetch;
+    m_snapNextPositionFetch = false;
     const qint64 expectedMs = m_positionBaseMs + currentClockElapsedMs();
     const bool jumped = positionJumped(reportedMs);
     if (jumped) {
@@ -2788,23 +2903,29 @@ void LrcApplet::onPositionFetched()
     }
 
     m_lastAcceptedMprisPositionMs = reportedMs;
+    m_lastRawMprisPositionUs = positionUs;
     m_mprisMeasurementTimer.start();
 
-    if (wasInvalid || !m_playing || jumped || !m_positionClock.isValid()) {
+    const qint64 signedDrift = reportedMs - expectedMs;
+    const bool noActiveLyricVisuals = !m_lyrics.isUsable() || m_pauseHidden || m_lineIndex < 0 || m_text.isEmpty();
+
+    if (wasInvalid || !m_playing || jumped || !m_positionClock.isValid()
+        || forceSnap || noActiveLyricVisuals || qAbs(signedDrift) > 150) {
         m_positionBaseMs = reportedMs;
+        m_fastDriftCorrection = false;
         if (m_playing) {
             m_positionClock.start();
         } else {
             m_positionClock.invalidate();
         }
+    } else if (qAbs(signedDrift) > 35) {
+        // Deadband of 35ms suppresses D-Bus quantization jitter from disturbing 50 FPS karaoke interpolation;
+        // moderate drift (35..150ms) is phase-locked by 50% on accelerated 150ms checks.
+        m_positionBaseMs = expectedMs + (signedDrift / 2);
+        m_positionClock.start();
+        m_fastDriftCorrection = true;
     } else {
-        const qint64 signedDrift = reportedMs - expectedMs;
-        // Deadband of 45ms suppresses D-Bus quantization jitter from disturbing 50 FPS karaoke interpolation;
-        // moderate drift (45..500ms) is smoothly phase-locked by 25% per poll without a hard step.
-        if (qAbs(signedDrift) > 45) {
-            m_positionBaseMs = expectedMs + (signedDrift / 4);
-            m_positionClock.start();
-        }
+        m_fastDriftCorrection = false;
     }
 
     m_trackJustChanged = false;
@@ -2842,18 +2963,22 @@ void LrcApplet::onPlayerSeeked(qint64 positionUs)
     // Check if this is a Repeat-One natural wrap at the end of a track
     if (m_repeatTrack && !m_trackJustChanged && m_playing && m_positionValid && m_trackLengthUs > 0) {
         const qint64 expected = m_positionBaseMs + currentClockElapsedMs();
-        const qint64 remainingMs = (m_trackLengthUs / 1000) - expected;
+        const qint64 acousticExpected = expected - m_gaplessLeadMs;
+        const qint64 remainingMs = (m_trackLengthUs / 1000) - acousticExpected;
         // A seek near the end alone is not evidence of repeat-one. Require the
         // player's loop setting and an actual end boundary before compensating.
-        if (remainingMs >= -5000 && remainingMs <= 250 && seekMs < 2000 && expected > 5000) {
+        if (remainingMs >= -5000 && remainingMs <= 250 && seekMs < 2000 && acousticExpected > 5000) {
             m_lastAcceptedMprisPositionMs = seekMs;
+            m_lastRawMprisPositionUs = positionUs;
             m_mprisMeasurementTimer.start();
             m_prevTrackNaturalEndTimer.start();
+            m_prevTrackRemainingAtWrapMs = qMax(0LL, remainingMs);
             m_gaplessLeadMs = isSpotify() ? kSpotifyGaplessLeadMs : 0;
             m_positionBaseMs = seekMs;
             m_positionClock.start();
             m_positionValid = true;
-            m_lineIndex = -1;
+            m_fastDriftCorrection = false;
+            setLineIndex(-1);
             m_wordCursor = 0;
             clearWordHighlight();
             m_positionRetries.start();
@@ -2871,12 +2996,14 @@ void LrcApplet::onPlayerSeeked(qint64 positionUs)
     // Spotify emits Seeked whenever an internal PlayerState update differs from its
     // extrapolated position by even 1ms. Only treat Seeked as a real manual seek
     // (wiping m_gaplessLeadMs) when the position actually jumped!
+    const bool wasTrackJustChanged = m_trackJustChanged;
     const bool isRealJump = (!m_positionValid || positionJumped(seekMs))
-        && !(m_trackJustChanged && seekMs < 2500);
+        && !(wasTrackJustChanged && seekMs < 2500);
 
     if (isRealJump) {
         m_recentSeekTimer.start();
         m_prevTrackNaturalEndTimer.invalidate();
+        m_prevTrackRemainingAtWrapMs = 0;
         m_gaplessLeadMs = 0;
         m_wordCursor = 0;
         if (!m_lyrics.isUsable() || m_pauseHidden) {
@@ -2884,7 +3011,10 @@ void LrcApplet::onPlayerSeeked(qint64 positionUs)
         }
     }
 
+    m_snapNextPositionFetch = false;
+    m_fastDriftCorrection = false;
     m_lastAcceptedMprisPositionMs = seekMs;
+    m_lastRawMprisPositionUs = positionUs;
     m_mprisMeasurementTimer.start();
     m_positionBaseMs = seekMs;
     if (m_playing) {
@@ -2892,11 +3022,24 @@ void LrcApplet::onPlayerSeeked(qint64 positionUs)
     } else {
         m_positionClock.invalidate();
     }
-    m_trackJustChanged = false;
+    if (seekMs > 0 || !wasTrackJustChanged) {
+        m_trackJustChanged = false;
+    }
     m_trackChangeRetries = 0;
     m_positionValid = true;
     m_positionRetries.start();
     m_positionChecks.start();
+
+    // When Seeked(0) arrives right on track start, verify 55ms later whether the playhead
+    // is actually advancing (gapless) or stationary at 0 while buffering.
+    if (m_playing && seekMs == 0) {
+        QTimer::singleShot(55, this, [this] {
+            if (m_playing && m_positionBaseMs == 0) {
+                m_positionRetries.invalidate();
+                requestPosition();
+            }
+        });
+    }
 
     if (m_pauseHidden) {
         m_pauseHidden = false;
@@ -3158,9 +3301,10 @@ void LrcApplet::updateWord()
         return;
     }
 
-    // Keep polling Position every kPositionCheckMs even if lyrics are missing or
-    // hidden on pause so that playhead state is always accurate when the track ends.
-    if (!m_positionChecks.isValid() || m_positionChecks.elapsed() > kPositionCheckMs) {
+    // Keep polling Position every kPositionCheckMs (or 150ms while actively phase-locking drift)
+    // even if lyrics are missing or hidden on pause so playhead state is always accurate.
+    const qint64 checkIntervalMs = m_fastDriftCorrection ? 150 : kPositionCheckMs;
+    if (!m_positionChecks.isValid() || m_positionChecks.elapsed() > checkIntervalMs) {
         m_positionChecks.start();
         requestPosition();
     }
@@ -3168,6 +3312,9 @@ void LrcApplet::updateWord()
     if (m_pauseHidden || !m_lyrics.isUsable()) {
         return;
     }
+
+    const bool revisionChanged = (m_renderedLyricsRevision != m_lyricsRevision);
+    m_renderedLyricsRevision = m_lyricsRevision;
 
     const bool wasIntro = isIntro();
     const bool wasBreak = isBreak();
@@ -3247,14 +3394,6 @@ void LrcApplet::updateWord()
 
     // Check if both main and background are inactive
     if (mainLineIndex < 0 && (!m_showBackingVocals || bgLineIndex < 0)) {
-        if (m_text.isEmpty()) {
-            setLineIndex(-1);
-            clearWordHighlight();
-            clearBacking();
-            setActive(false);
-            return;
-        }
-
         auto clearDisplayAndHighlights = [this]() {
             setLineIndex(-1);
             clearWordHighlight();
@@ -3262,6 +3401,11 @@ void LrcApplet::updateWord()
             setText(QString());
             setActive(false);
         };
+
+        if (m_text.isEmpty() || revisionChanged) {
+            clearDisplayAndHighlights();
+            return;
+        }
 
         // Check if playback is past the last line (outro)
         if (!m_lyrics.lines.isEmpty() && m_positionMs > m_lyrics.lines.last().endMs) {
@@ -3362,7 +3506,7 @@ void LrcApplet::updateWord()
             }
         }
 
-        const bool lineChanged = (activeLineIdx != m_lineIndex);
+        const bool lineChanged = (activeLineIdx != m_lineIndex) || revisionChanged;
         const bool textDiff = (displayLine != m_text);
         const bool wordDiff = (currentWord != m_word || currentStart != m_wordStart || currentEnd != m_wordEnd || calculatedSungEnd != m_sungEnd);
         const bool backingDiff = (!m_backingText.isEmpty() || m_backingWordStart != 0 || m_backingWordEnd != 0 || m_backingSungEnd != 0);
@@ -3405,7 +3549,7 @@ void LrcApplet::updateWord()
     // Experimental separate rendering mode:
     // MAIN and BACK highlight SIMULTANEOUSLY and independently with independent cursors/properties per voice.
     if (mainLineIndex >= 0) {
-        const bool lineChanged = (m_lineIndex != mainLineIndex);
+        const bool lineChanged = (m_lineIndex != mainLineIndex) || revisionChanged;
         const LyricLine &mainLine = m_lyrics.lines.at(mainLineIndex);
         if (m_cachedProjectedRevision != m_lyricsRevision
             || m_cachedProjectedLineIndex != mainLineIndex
@@ -3638,7 +3782,7 @@ void LrcApplet::updateWord()
 
         // If bgLine started while the previous main line was still active, keep holding
         // the completed main line text during the short inter-line gap instead of blinking it out.
-        bool holdPrevMain = !m_text.isEmpty()
+        bool holdPrevMain = !revisionChanged && !m_text.isEmpty()
             && m_lineIndex >= 0 && m_lineIndex < m_lyrics.lines.size()
             && !m_lyrics.lines.at(m_lineIndex).isBackground
             && bgLine.startMs < m_lyrics.lines.at(m_lineIndex).endMs;
@@ -3667,7 +3811,7 @@ void LrcApplet::updateWord()
         }
 
         // Standalone Bg-only line (no main line active)
-        const bool lineChanged = (m_lineIndex != bgLineIndex);
+        const bool lineChanged = (m_lineIndex != bgLineIndex) || revisionChanged;
         const bool textDiff = !m_text.isEmpty();
         const bool wordDiff = (!m_word.isEmpty() || m_wordStart != 0 || m_wordEnd != 0 || m_sungEnd != 0 || m_wordProgress != 0.0);
         const bool backingDiff = (m_backingText != newBackingText || m_backingWordStart != newBackingStart || m_backingWordEnd != newBackingEnd || m_backingSungEnd != calculatedBackingSungEnd);
@@ -3726,6 +3870,7 @@ void LrcApplet::invalidatePlayerCandidates()
 {
     m_candidates.clear();
     m_busPlayers.clear();
+    m_playerTrackSignatures.clear();
     m_probed = false;
     m_candidatesTimer.invalidate();
     m_candidateIndex = 0;
@@ -3862,6 +4007,7 @@ void LrcApplet::probeCandidates()
     for (const QString &name : gone) {
         if (!live.removeOne(name)) {
             m_playerScores.remove(name);
+            m_playerTrackSignatures.remove(name);
         }
     }
 
@@ -3883,14 +4029,27 @@ void LrcApplet::probeCandidates()
                 // it would be worse than none.
                 m_playerScores.remove(player);
                 m_playerPlaying.remove(player);
+                m_playerTrackSignatures.remove(player);
             } else {
-                m_playerScores.insert(player, musicScore(reply.value()));
+                const QVariantMap props = reply.value();
+                m_playerScores.insert(player, musicScore(props));
                 // Whether it is playing right now decides the favourite player and
                 // whether the one we watch may be left, so it is kept apart from
                 // the score: a score of a paused player is still high.
                 m_playerPlaying.insert(player,
-                                       reply.value().value(QStringLiteral("PlaybackStatus")).toString()
+                                       props.value(QStringLiteral("PlaybackStatus")).toString()
                                            == QLatin1String("Playing"));
+                const QVariantMap meta = toVariantMap(props.value(QStringLiteral("Metadata")));
+                const QString probedTitle = meta.value(QStringLiteral("xesam:title")).toString().simplified().toCaseFolded();
+                const QString probedArtist = trackArtists(meta.value(QStringLiteral("xesam:artist"))).join(QStringLiteral(", ")).simplified().toCaseFolded();
+                const QString probedSpotifyId = SpicyLyrics::trackIdFromMpris(mprisTrackId(meta.value(QStringLiteral("mpris:trackid"))));
+                QString sig;
+                if (!probedSpotifyId.isEmpty()) {
+                    sig = QStringLiteral("sp:") + probedSpotifyId;
+                } else if (!probedTitle.isEmpty()) {
+                    sig = probedTitle + QLatin1Char('\t') + probedArtist;
+                }
+                m_playerTrackSignatures.insert(player, sig);
             }
 
             if (!m_probeWatchers.isEmpty()) {
@@ -3962,7 +4121,17 @@ void LrcApplet::sortCandidatesByScore()
         } else if (currentIsWeb && !bestIsWeb && bestIsPlaying) {
             takeBest = true;
         } else if (currentIsPlaying) {
-            takeBest = bestScore > currentScore + kPlayerSwitchMargin;
+            QString activeSig = !m_spotifyTrackId.isEmpty()
+                ? (QStringLiteral("sp:") + m_spotifyTrackId)
+                : (m_trackTitle.isEmpty()
+                       ? QString()
+                       : (m_trackTitle.simplified().toCaseFolded() + QLatin1Char('\t') + m_trackArtist.simplified().toCaseFolded()));
+            if (activeSig.isEmpty()) {
+                activeSig = m_playerTrackSignatures.value(m_player);
+            }
+            const QString bestSig = m_playerTrackSignatures.value(bestCandidate);
+            const bool mirroringSameTrack = !activeSig.isEmpty() && activeSig == bestSig;
+            takeBest = !mirroringSameTrack && (bestScore > currentScore + kPlayerSwitchMargin);
         } else {
             takeBest = bestScore > 0 && bestCandidate != m_player;
         }
@@ -4308,10 +4477,11 @@ void LrcApplet::applyPlayerProperties(const QVariantMap &properties, const QStri
 
     if (hasStatus) {
         const bool statusChanged = (!wasPlayingKnown || wasPlaying != nowPlaying);
+        const bool watcherJustStarted = m_positionWatcher && m_positionFetchTimer.isValid() && m_positionFetchTimer.elapsed() < 20;
         if (statusChanged && !m_positionWatcher) {
             m_positionValid = false;
             m_positionRetries.invalidate();
-        } else if (wasPlayingKnown && wasPlaying != nowPlaying) {
+        } else if (wasPlayingKnown && wasPlaying != nowPlaying && !watcherJustStarted) {
             if (m_positionWatcher) {
                 delete m_positionWatcher;
                 m_positionWatcher = nullptr;
@@ -4711,10 +4881,7 @@ bool LrcApplet::applyCandidateLyrics(const Lyrics &lyrics, const QString &provid
     m_cachedProjectedLineIndex = -1;
     m_cachedProjectedLine = ProjectedLine();
     m_wordSynced = (lyrics.type == LyricsType::Syllable);
-    m_lineIndex = -1;
     m_wordCursor = 0;
-    clearWordHighlight();
-    clearBacking();
 
     if (m_fromSpicy) {
         m_expiryGeneration = m_lookupGeneration;
@@ -4736,7 +4903,14 @@ bool LrcApplet::applyCandidateLyrics(const Lyrics &lyrics, const QString &provid
         m_expiryTimer.stop();
     }
 
-    requestPosition();
+    requestFreshPosition();
+    if (m_pauseHidden || !m_positionValid) {
+        setLineIndex(-1);
+        clearWordHighlight();
+        clearBacking();
+        setText(QString());
+        setActive(false);
+    }
     if (m_pauseHidden) {
         m_wordTimer.stop();
     } else {

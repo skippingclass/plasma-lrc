@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.11.1 — 2026-12-06
+
+- Snap playback position immediately when lyrics load after track start or upgrade from line-synced to word-synced, eliminating multi-second phase-lock lag from initial stream buffering.
+- Resynchronize displayed panel text and word highlight offsets on `lyricsChanged` even when an upgraded provider resolves on the same `lineIndex`, and clear stale lines immediately when a new revision lands in an intro or inter-line gap.
+- Compute acoustic remaining time (`currentPos - gaplessLeadMs`) on track transitions so drained streams never receive a false 1000 ms gapless delay while consecutive pre-buffered Spotify transitions keep exact compensation.
+- Verify `Seeked(0)` on track start and detect stationary/buffering playheads across all MPRIS players (both at `0 ms` and early-track frame stalls) so the interpolation clock never races ahead of silent buffering.
+- Restart in-flight or mismatched lookups when `mpris:length` arrives after initial track metadata, avoid `800 ms` stale-position retry freezes when attaching mid-track, and prevent proxy ping-pong (`playerctld` / underlying player) on identical tracks.
+
 ## 1.11.0 — 2026-11-22
 
 - Redesign the panel popup into a full MPRIS media controller with large album art, soft ambient cover-color glow, click-to-raise player support, separated track title/artist/album typography, and a live playback status badge.
