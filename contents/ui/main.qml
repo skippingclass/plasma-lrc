@@ -149,33 +149,11 @@ PlasmoidItem {
         }
 
         function onHasLyricsChanged() {
-            if (!root.hasLyrics) {
-                root.displayedLineIndex = -1;
-                root.wordStart = 0;
-                root.wordEnd = 0;
-                root.sungEnd = 0;
-                root.backingWordStart = 0;
-                root.backingWordEnd = 0;
-                root.backingSungEnd = 0;
-                if (!root.compactRepresentationItem) {
-                    root.displayedLyric = "";
-                    root.displayedBacking = "";
-                }
-            } else {
-                if (!root.compactRepresentationItem) {
-                    root.syncDisplayedState();
+            if (!root.compactRepresentationItem) {
+                if (!root.hasLyrics) {
+                    root.clearDisplayedState();
                 } else {
-                    root.displayedLineIndex = Plasmoid.lineIndex;
-                    root.wordStart = (Plasmoid.wordStart !== undefined ? Plasmoid.wordStart : 0);
-                    root.wordEnd = (Plasmoid.wordEnd !== undefined ? Plasmoid.wordEnd : 0);
-                    root.sungEnd = (Plasmoid.sungEnd !== undefined ? Plasmoid.sungEnd : root.wordEnd);
-                    const bwStart = (Plasmoid.backingWordStart !== undefined ? Plasmoid.backingWordStart : 0);
-                    const bwEnd = (Plasmoid.backingWordEnd !== undefined ? Plasmoid.backingWordEnd : 0);
-                    const strippedWord = root.stripOuterBrackets(root.backingText, bwStart, bwEnd);
-                    root.backingWordStart = strippedWord.start;
-                    root.backingWordEnd = strippedWord.end;
-                    const rawBgSung = (Plasmoid.backingSungEnd !== undefined ? Plasmoid.backingSungEnd : bwEnd);
-                    root.backingSungEnd = root.stripOuterBrackets(root.backingText, 0, rawBgSung).end;
+                    root.syncDisplayedState();
                 }
             }
         }
@@ -897,6 +875,16 @@ PlasmoidItem {
                     opacity: 1.0
                 }
 
+                NumberAnimation {
+                    id: fadeInAnim
+                    target: lyricLabel
+                    property: "opacity"
+                    from: 0.0
+                    to: 1.0
+                    duration: 75
+                    easing.type: Easing.OutCubic
+                }
+
                 SequentialAnimation {
                     id: lineFadeAnim
 
@@ -925,18 +913,36 @@ PlasmoidItem {
                     target: Plasmoid
 
                     function onLyricsChanged() {
-                        lineFadeAnim.stop();
                         if (root.hasLyrics) {
+                            const wasEmpty = (root.displayedLyric.length === 0 && root.displayedBacking.length === 0);
+                            const sameText = !wasEmpty && root.lyricText === root.displayedLyric && root.backingText === root.displayedBacking;
+                            if (sameText) {
+                                root.syncDisplayedState();
+                                if (!fadeInAnim.running && !lineFadeAnim.running) {
+                                    lyricLabel.opacity = 1.0;
+                                }
+                                return;
+                            }
+                            lineFadeAnim.stop();
                             root.syncDisplayedState();
+                            if (wasEmpty && Plasmoid.fadeTransition) {
+                                lyricLabel.opacity = 0.0;
+                                fadeInAnim.restart();
+                            } else if (!fadeInAnim.running) {
+                                lyricLabel.opacity = 1.0;
+                            }
                         } else {
+                            lineFadeAnim.stop();
+                            fadeInAnim.stop();
                             root.clearDisplayedState();
+                            lyricLabel.opacity = 1.0;
                         }
-                        lyricLabel.opacity = 1.0;
                     }
 
                     function onLineIndexChanged() {
                         if (Plasmoid.lineIndex < 0) {
                             lineFadeAnim.stop();
+                            fadeInAnim.stop();
                             root.clearDisplayedState();
                             lyricLabel.opacity = 1.0;
                             return;
@@ -949,11 +955,25 @@ PlasmoidItem {
                         const hadDisplayedContent = (root.displayedLyric.length > 0 || root.displayedBacking.length > 0);
                         const hasNewContent = (root.lyricText.length > 0 || root.backingText.length > 0);
 
-                        if (!Plasmoid.fadeTransition || !root.hasLyrics || !hadDisplayedContent || !hasNewContent) {
+                        // Same visible text after a lyrics revision upgrade (e.g. Line -> Syllable):
+                        // update index and word offsets silently without flickering opacity.
+                        if (hadDisplayedContent && root.lyricText === root.displayedLyric && root.backingText === root.displayedBacking) {
+                            root.syncDisplayedState();
+                            return;
+                        }
+
+                        if (!Plasmoid.fadeTransition || !root.hasLyrics || !hasNewContent) {
                             lineFadeAnim.stop();
+                            fadeInAnim.stop();
                             root.syncDisplayedState();
                             lyricLabel.opacity = 1.0;
+                        } else if (!hadDisplayedContent) {
+                            lineFadeAnim.stop();
+                            root.syncDisplayedState();
+                            lyricLabel.opacity = 0.0;
+                            fadeInAnim.restart();
                         } else {
+                            fadeInAnim.stop();
                             lineFadeAnim.stop();
                             lineFadeAnim.restart();
                         }
@@ -978,12 +998,19 @@ PlasmoidItem {
 
                     function onHasLyricsChanged() {
                         lineFadeAnim.stop();
+                        fadeInAnim.stop();
                         if (!root.hasLyrics) {
                             root.clearDisplayedState();
                             lyricLabel.opacity = 1.0;
                         } else {
+                            const wasEmpty = (root.displayedLyric.length === 0 && root.displayedBacking.length === 0);
                             root.syncDisplayedState();
-                            lyricLabel.opacity = 1.0;
+                            if (wasEmpty && Plasmoid.fadeTransition) {
+                                lyricLabel.opacity = 0.0;
+                                fadeInAnim.restart();
+                            } else {
+                                lyricLabel.opacity = 1.0;
+                            }
                         }
                     }
                 }

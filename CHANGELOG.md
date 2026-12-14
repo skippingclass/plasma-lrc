@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.11.2 — 2026-12-15
+
+- Eliminate initial lyric flicker by holding back provisional line-synced results for up to 350 ms when higher-priority or word-synced providers are still in flight (`LyricsPipelineManager::hasPotentialUpgrade`), smoothing initial appearance from empty in `main.qml` with a 75 ms fade-in, preserving `prevTrackLastPositionMs` across `nextTrack()`/`previousTrack()` with extended stale-position retries, and deferring pause-hidden reveal until fresh position arrives on resume.
+- Keep focus on the currently watched paused player instead of jumping to another paused player with a higher score, and pin the player explicitly paused through the widget UI (`togglePlayPause()`) so already-playing background media does not steal focus until a newly started player takes over or the pinned player resumes/stops.
+- Add a bounded in-memory session lyrics cache in `LrcApplet` (keyed by track identity and active provider configuration, respecting Spicy Lyrics expiry and invalidated on retry/clear/settings changes) so pausing/unpausing or switching between two players restores already-fetched lyrics immediately without re-running network searches.
+
 ## 1.11.1 — 2026-12-06
 
 - Snap playback position immediately when lyrics load after track start or upgrade from line-synced to word-synced, eliminating multi-second phase-lock lag from initial stream buffering.

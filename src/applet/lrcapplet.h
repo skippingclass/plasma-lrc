@@ -11,6 +11,7 @@
 #include <QDateTime>
 #include <QElapsedTimer>
 #include <QProcess>
+#include <QSet>
 #include <QStringList>
 #include <QTimer>
 #include <QUrl>
@@ -595,6 +596,7 @@ private Q_SLOTS:
     void onPositionFetched();
     void onPauseTimeout();
     void onLyricsExpired();
+    void onProvisionalTimeout();
     /// Whether the reported position differs from ours by more than a seek.
     bool positionJumped(qint64 reportedMs) const;
     void updateWord();
@@ -631,6 +633,15 @@ private:
     TrackMetadata currentTrackMetadata() const;
     void requestLyrics(bool restoreRememberedMatch = true);
     void startAutomaticLyrics(const TrackMetadata &meta);
+    void commitPipelineLyrics(quint64 generation, const Lyrics &lyrics, const QString &providerId);
+    void clearPendingProvisional();
+    QString sessionLyricsCacheKey(const TrackMetadata &meta) const;
+    void storeSessionLyrics(const TrackMetadata &meta, const Lyrics &lyrics, const QString &providerId, bool fromSpicy);
+    void storeSessionLyricsMissing(const TrackMetadata &meta, MissingReason reason);
+    bool restoreSessionLyrics(const TrackMetadata &meta);
+    void invalidateSessionLyrics(const TrackMetadata &meta);
+    void clearSessionLyricsCache();
+    void clearUserPausePin();
     void resetManualMatch();
     bool applyCandidateLyrics(const Lyrics &lyrics, const QString &providerId, const QString &candidateId);
     bool updateSongContext();
@@ -690,6 +701,8 @@ private:
     QTimer m_pauseTimer;
     /// Dedicated timer for Spicy Lyrics API expiry deadline.
     QTimer m_expiryTimer;
+    /// Short holdback window for provisional Line results while better/Syllable providers are in flight.
+    QTimer m_provisionalTimer;
     QProcess *m_process;
     LyricsPipelineManager *m_pipeline;
     LocalProvider *m_localProvider;
@@ -774,6 +787,12 @@ private:
     QHash<QString, bool> m_playerPlaying;
     /// Normalized track signature per probed player to avoid proxy ping-pong on identical tracks.
     QHash<QString, QString> m_playerTrackSignatures;
+    /// Tracks explicit widget-UI pause so background/paused players do not steal focus.
+    bool m_userPausePending = false;
+    QString m_userPausePendingPlayer;
+    QElapsedTimer m_userPausePendingTimer;
+    QString m_userPausedPlayer;
+    QSet<QString> m_playingAtUserPause;
     /// Pending GetAll calls of probeCandidates().
     QList<QDBusPendingCallWatcher *> m_probeWatchers;
     QElapsedTimer m_candidatesTimer;
@@ -790,6 +809,28 @@ private:
     bool m_playingKnown;
     bool m_started;
     bool m_pauseHidden = false;
+    bool m_pendingUnpauseReveal = false;
+
+    struct PendingProvisionalLyrics {
+        quint64 generation = 0;
+        Lyrics lyrics;
+        QString providerId;
+        bool active = false;
+    };
+    PendingProvisionalLyrics m_pendingProvisional;
+
+    struct SessionLyricsEntry {
+        QString key;
+        Lyrics lyrics;
+        QString providerId;
+        bool fromSpicy = false;
+        bool found = false;
+        MissingReason missingReason = MissingReason::NotFound;
+        qint64 cachedAtMs = 0;
+    };
+    static constexpr int kMaxSessionLyricsCacheEntries = 48;
+    static constexpr qint64 kSessionNegativeCacheTtlMs = 5LL * 60 * 1000;
+    QList<SessionLyricsEntry> m_sessionLyricsCache;
 
     // Word-level lyrics of the current track
     Lyrics m_lyrics;

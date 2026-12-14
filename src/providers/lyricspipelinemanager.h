@@ -66,6 +66,7 @@ public:
     TrackMetadata currentMeta() const { return m_currentMeta; }
     quint64 currentGeneration() const { return m_currentGeneration; }
     bool isLookupActive() const { return m_isLookupActive; }
+    bool hasPotentialUpgrade(const QString &providerId, LyricsType quality) const;
     QString bestProviderId() const { return m_bestProviderId; }
     LyricsType bestQuality() const { return m_bestQuality; }
 

@@ -64,6 +64,13 @@ constexpr int kDBusCallTimeoutMs = 5000;
 // empty. A pause between lines can be a second and a half, so this has to be
 // clearly longer than that.
 constexpr int kTailGraceMs = 2500;
+// Short window to hold back a provisional Line-synced result while higher-priority
+// or Syllable-synced providers are still in flight, preventing an initial flicker
+// when a fast Line cache hit is immediately replaced by a Syllable result.
+constexpr int kProvisionalHoldbackMs = 350;
+// Maximum time to wait for a player's PlaybackStatus=Paused confirmation after the
+// user clicks Play/Pause in the widget UI.
+constexpr qint64 kUserPausePendingWindowMs = 3000;
 
 // All entries of contents/config/main.xml live in this group, and that is also
 // where KConfigLoader writes them (the applet's own group is only prepended to
@@ -337,6 +344,9 @@ LrcApplet::LrcApplet(QObject *parent, const KPluginMetaData &data, const QVarian
     m_expiryTimer.setSingleShot(true);
     connect(&m_expiryTimer, &QTimer::timeout, this, &LrcApplet::onLyricsExpired);
 
+    m_provisionalTimer.setSingleShot(true);
+    connect(&m_provisionalTimer, &QTimer::timeout, this, &LrcApplet::onProvisionalTimeout);
+
     m_watchdog.setSingleShot(true);
     connect(&m_watchdog, &QTimer::timeout, this, [this] {
         if (m_process && m_process->state() != QProcess::NotRunning) {
@@ -415,6 +425,8 @@ void LrcApplet::startPolling()
 
 void LrcApplet::refresh()
 {
+    invalidateSessionLyrics(currentTrackMetadata());
+    clearUserPausePin();
     if (m_pipeline) {
         m_pipeline->invalidateCaches(currentTrackMetadata());
     }
@@ -435,6 +447,7 @@ void LrcApplet::refresh()
 
 void LrcApplet::clearCache()
 {
+    clearSessionLyricsCache();
     if (m_candidateController) {
         if (!m_candidateController->isRestoringMatch()) {
             m_candidateController->close();
@@ -448,6 +461,8 @@ void LrcApplet::clearCache()
 
 void LrcApplet::retryLyricsSearch()
 {
+    clearPendingProvisional();
+    invalidateSessionLyrics(currentTrackMetadata());
     if (m_candidateController) {
         m_candidateController->close();
     }
@@ -705,6 +720,10 @@ void LrcApplet::readSettings()
     if (offsetChanged) {
         Q_EMIT songPreferencesChanged();
         updateWord();
+    }
+
+    if (providerSettingsChanged) {
+        clearSessionLyricsCache();
     }
 
     if (providerSettingsChanged && !m_watchedService.isEmpty() && !m_trackTitle.isEmpty()) {
@@ -1019,6 +1038,7 @@ void LrcApplet::onProcessFinished()
             m_wordTimer.start(m_playing ? kWordTickMs : kIdleTickMs);
             updateWord();
         }
+        storeSessionLyrics(currentTrackMetadata(), parsed, QStringLiteral("lrc_tty"), false);
         Q_EMIT lyricsChanged();
         return;
     }
@@ -1115,15 +1135,16 @@ void LrcApplet::setPlaying(bool playing, bool known)
 
     if (playing) {
         m_pauseTimer.stop();
-        if (m_pauseHidden) {
+        if (m_pauseHidden && !m_pendingUnpauseReveal) {
             m_pauseHidden = false;
             Q_EMIT pauseHiddenChanged();
         }
-        if (m_lyrics.isUsable() && m_positionValid) {
+        if (m_lyrics.isUsable() && m_positionValid && !m_pauseHidden) {
             updateWord();
         }
         poll();
     } else if (known && !playing) {
+        m_pendingUnpauseReveal = false;
         if (wasPlaying) {
             // User paused active playback: give pauseHideDelay seconds grace period
             if (m_pauseHideDelay > 0 && !m_pauseHidden) {
@@ -1144,6 +1165,7 @@ void LrcApplet::setPlaying(bool playing, bool known)
             }
         }
     } else if (!known) {
+        m_pendingUnpauseReveal = false;
         m_pauseTimer.stop();
         if (m_pauseHidden) {
             m_pauseHidden = false;
@@ -1177,6 +1199,7 @@ void LrcApplet::setTrackInfo(const QString &trackInfo)
 
 void LrcApplet::clearLyrics()
 {
+    clearPendingProvisional();
     m_fetchingFromSpicy = false;
     m_fetchingLrc = false;
     m_lrclibKey.clear();
@@ -1236,9 +1259,15 @@ void LrcApplet::resetTrackPosition(bool isTrackTransition)
         delete m_positionWatcher;
         m_positionWatcher = nullptr;
     }
-    m_prevTrackLastPositionMs = (isTrackTransition && m_positionValid)
-        ? qMax(0LL, m_positionBaseMs + currentClockElapsedMs())
-        : 0LL;
+    if (isTrackTransition) {
+        if (m_positionValid) {
+            m_prevTrackLastPositionMs = qMax(0LL, m_positionBaseMs + currentClockElapsedMs());
+        } else if (!m_trackJustChanged) {
+            m_prevTrackLastPositionMs = 0LL;
+        }
+    } else {
+        m_prevTrackLastPositionMs = 0LL;
+    }
     m_positionMs = 0;
     m_positionBaseMs = 0;
     m_lastAcceptedMprisPositionMs = 0;
@@ -1393,6 +1422,8 @@ void LrcApplet::cancelProcess()
  */
 void LrcApplet::clearDisplay()
 {
+    clearPendingProvisional();
+    m_pendingUnpauseReveal = false;
     m_candidateController->close();
     resetManualMatch();
     cancelProcess();
@@ -1508,6 +1539,7 @@ void LrcApplet::handleLyricsExpired()
         return;
     }
 
+    invalidateSessionLyrics(currentTrackMetadata());
     resetManualMatch();
 
     // Discard active lyrics and cached full/current lyric strings
@@ -1540,6 +1572,13 @@ void LrcApplet::togglePlayPause()
 {
     if (m_watchedService.isEmpty()) {
         return;
+    }
+    if (isPlaying() && !m_player.isEmpty()) {
+        m_userPausePending = true;
+        m_userPausePendingPlayer = m_player;
+        m_userPausePendingTimer.start();
+    } else {
+        clearUserPausePin();
     }
     QDBusMessage msg = QDBusMessage::createMethodCall(m_watchedService, s_playerPath, s_playerInterface, QStringLiteral("PlayPause"));
     QDBusConnection::sessionBus().send(msg);
@@ -1793,6 +1832,7 @@ void LrcApplet::toggleBlacklistCurrentTrack()
         m_blacklistedTracks = entries.join(QStringLiteral("; "));
         saveBlacklist();
         // Reload lyrics
+        invalidateSessionLyrics(currentTrackMetadata());
         m_lyricsLookupDone = false;
         requestLyrics();
     } else {
@@ -1806,6 +1846,8 @@ void LrcApplet::toggleBlacklistCurrentTrack()
 
 void LrcApplet::handleCurrentTrackBlacklisted()
 {
+    clearPendingProvisional();
+    invalidateSessionLyrics(currentTrackMetadata());
     cancelProcess();
     if (m_pipeline) {
         m_pipeline->cancel();
@@ -1930,6 +1972,7 @@ void LrcApplet::discardCurrentLyrics()
     if (m_lyricsDiscarded) {
         return;
     }
+    clearPendingProvisional();
     m_lyricsDiscarded = true;
     m_discardedLyrics = m_lyrics;
     m_discardedFromSpicy = m_fromSpicy;
@@ -2207,6 +2250,7 @@ void LrcApplet::requestLyrics(bool restoreRememberedMatch)
         m_candidateController->close();
     }
 
+    clearPendingProvisional();
     cancelProcess();
     m_pipeline->cancel();
     const TrackMetadata meta = currentTrackMetadata();
@@ -2247,10 +2291,202 @@ void LrcApplet::startAutomaticLyrics(const TrackMetadata &meta)
             return;
         }
     }
+    if (restoreSessionLyrics(meta)) {
+        return;
+    }
     m_pipeline->requestLyrics(meta, m_lookupGeneration);
 }
 
-void LrcApplet::onPipelineResolved(quint64 generation, const Lyrics &lyrics, const QString &providerId)
+void LrcApplet::clearPendingProvisional()
+{
+    m_provisionalTimer.stop();
+    m_pendingProvisional = PendingProvisionalLyrics();
+}
+
+void LrcApplet::onProvisionalTimeout()
+{
+    if (!m_pendingProvisional.active) {
+        return;
+    }
+    const PendingProvisionalLyrics pending = m_pendingProvisional;
+    clearPendingProvisional();
+    if (pending.generation == m_lookupGeneration && !m_lyricsDiscarded
+        && !isCurrentTrackBlacklisted() && !m_manualCandidateSelected && !m_lyrics.isUsable()) {
+        commitPipelineLyrics(pending.generation, pending.lyrics, pending.providerId);
+    }
+}
+
+QString LrcApplet::sessionLyricsCacheKey(const TrackMetadata &meta) const
+{
+    if (meta.title.trimmed().isEmpty() && meta.spotifyTrackId.trimmed().isEmpty()) {
+        return {};
+    }
+    QStringList enabledProviders;
+    if (m_pipeline) {
+        for (const QString &id : m_pipeline->providerOrder()) {
+            if (m_pipeline->isProviderEnabled(id)) {
+                enabledProviders.append(id);
+            }
+        }
+    }
+    const QString providerFingerprint = enabledProviders.join(QLatin1Char(','))
+        + QLatin1Char('|') + (m_useSpicy ? QLatin1Char('1') : QLatin1Char('0'))
+        + QLatin1Char('|') + m_localFolderConfig
+        + QLatin1Char('|') + m_customUrlConfig
+        + QLatin1Char('|') + m_customHeadersConfig;
+
+    const qint64 durationSec = meta.durationMs > 0 ? qRound64(static_cast<double>(meta.durationMs) / 1000.0) : 0;
+    if (!meta.spotifyTrackId.isEmpty()) {
+        return QStringLiteral("sp:") + meta.spotifyTrackId
+            + QLatin1Char('\t') + QString::number(durationSec)
+            + QLatin1Char('\t') + providerFingerprint;
+    }
+    return meta.title.simplified().toCaseFolded()
+        + QLatin1Char('\t') + meta.artist.simplified().toCaseFolded()
+        + QLatin1Char('\t') + QString::number(durationSec)
+        + QLatin1Char('\t') + (meta.isWebSession ? QLatin1Char('1') : QLatin1Char('0'))
+        + QLatin1Char('\t') + providerFingerprint;
+}
+
+void LrcApplet::storeSessionLyrics(const TrackMetadata &meta, const Lyrics &lyrics, const QString &providerId, bool fromSpicy)
+{
+    if (!lyrics.isUsable()) {
+        return;
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (fromSpicy && (lyrics.validUntilMs <= 0 || now >= lyrics.validUntilMs)) {
+        return;
+    }
+    const QString key = sessionLyricsCacheKey(meta);
+    if (key.isEmpty()) {
+        return;
+    }
+    for (int i = 0; i < m_sessionLyricsCache.size(); ++i) {
+        if (m_sessionLyricsCache.at(i).key == key) {
+            m_sessionLyricsCache.removeAt(i);
+            break;
+        }
+    }
+    SessionLyricsEntry entry;
+    entry.key = key;
+    entry.lyrics = lyrics;
+    entry.providerId = providerId;
+    entry.fromSpicy = fromSpicy;
+    entry.found = true;
+    entry.cachedAtMs = now;
+    m_sessionLyricsCache.append(entry);
+    while (m_sessionLyricsCache.size() > kMaxSessionLyricsCacheEntries) {
+        m_sessionLyricsCache.removeFirst();
+    }
+}
+
+void LrcApplet::storeSessionLyricsMissing(const TrackMetadata &meta, MissingReason reason)
+{
+    if (reason != MissingReason::NotFound && reason != MissingReason::Unsynced) {
+        return;
+    }
+    const QString key = sessionLyricsCacheKey(meta);
+    if (key.isEmpty()) {
+        return;
+    }
+    for (int i = 0; i < m_sessionLyricsCache.size(); ++i) {
+        if (m_sessionLyricsCache.at(i).key == key) {
+            m_sessionLyricsCache.removeAt(i);
+            break;
+        }
+    }
+    SessionLyricsEntry entry;
+    entry.key = key;
+    entry.found = false;
+    entry.missingReason = reason;
+    entry.cachedAtMs = QDateTime::currentMSecsSinceEpoch();
+    m_sessionLyricsCache.append(entry);
+    while (m_sessionLyricsCache.size() > kMaxSessionLyricsCacheEntries) {
+        m_sessionLyricsCache.removeFirst();
+    }
+}
+
+bool LrcApplet::restoreSessionLyrics(const TrackMetadata &meta)
+{
+    const QString key = sessionLyricsCacheKey(meta);
+    if (key.isEmpty()) {
+        return false;
+    }
+    int foundIdx = -1;
+    for (int i = 0; i < m_sessionLyricsCache.size(); ++i) {
+        if (m_sessionLyricsCache.at(i).key == key) {
+            foundIdx = i;
+            break;
+        }
+    }
+    if (foundIdx < 0) {
+        return false;
+    }
+
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    SessionLyricsEntry entry = m_sessionLyricsCache.at(foundIdx);
+
+    if (entry.found) {
+        if (entry.fromSpicy && (entry.lyrics.validUntilMs <= 0 || now >= entry.lyrics.validUntilMs)) {
+            m_sessionLyricsCache.removeAt(foundIdx);
+            return false;
+        }
+        if (!entry.providerId.isEmpty() && entry.providerId != QLatin1String("lrc_tty")
+            && m_pipeline && !m_pipeline->isProviderEnabled(entry.providerId)) {
+            m_sessionLyricsCache.removeAt(foundIdx);
+            return false;
+        }
+    } else {
+        if (now - entry.cachedAtMs > kSessionNegativeCacheTtlMs) {
+            m_sessionLyricsCache.removeAt(foundIdx);
+            return false;
+        }
+    }
+
+    // Touch LRU order.
+    m_sessionLyricsCache.move(foundIdx, m_sessionLyricsCache.size() - 1);
+
+    if (!entry.found) {
+        m_fetchingLrc = false;
+        m_fetchingFromSpicy = false;
+        m_lyricsLookupDone = true;
+        m_missingReason = entry.missingReason;
+        updateSearchingLyricsState();
+        if (m_playing && !m_pauseHidden) {
+            m_wordTimer.start(kIdleTickMs);
+        } else {
+            m_wordTimer.stop();
+        }
+        Q_EMIT lyricsChanged();
+        return true;
+    }
+
+    m_fetchingLrc = false;
+    m_fetchingFromSpicy = false;
+    m_lyricsLookupDone = true;
+    commitPipelineLyrics(m_lookupGeneration, entry.lyrics, entry.providerId);
+    return true;
+}
+
+void LrcApplet::invalidateSessionLyrics(const TrackMetadata &meta)
+{
+    const QString key = sessionLyricsCacheKey(meta);
+    if (key.isEmpty()) {
+        return;
+    }
+    for (int i = m_sessionLyricsCache.size() - 1; i >= 0; --i) {
+        if (m_sessionLyricsCache.at(i).key == key) {
+            m_sessionLyricsCache.removeAt(i);
+        }
+    }
+}
+
+void LrcApplet::clearSessionLyricsCache()
+{
+    m_sessionLyricsCache.clear();
+}
+
+void LrcApplet::commitPipelineLyrics(quint64 generation, const Lyrics &lyrics, const QString &providerId)
 {
     if (generation != m_lookupGeneration || m_lyricsDiscarded || isCurrentTrackBlacklisted() || m_manualCandidateSelected) {
         return;
@@ -2275,6 +2511,8 @@ void LrcApplet::onPipelineResolved(quint64 generation, const Lyrics &lyrics, con
         m_fetchingLrc = false;
         m_fetchingFromSpicy = false;
         m_lyricsLookupDone = true;
+        storeSessionLyrics(m_lastSearchRawMeta.title.isEmpty() ? currentTrackMetadata() : m_lastSearchRawMeta,
+                           lyrics, providerId, fromSpicy);
     }
     updateSearchingLyricsState();
 
@@ -2312,16 +2550,63 @@ void LrcApplet::onPipelineResolved(quint64 generation, const Lyrics &lyrics, con
     Q_EMIT lyricsChanged();
 }
 
+void LrcApplet::onPipelineResolved(quint64 generation, const Lyrics &lyrics, const QString &providerId)
+{
+    if (generation != m_lookupGeneration || m_lyricsDiscarded || isCurrentTrackBlacklisted() || m_manualCandidateSelected) {
+        return;
+    }
+
+    const bool fromSpicy = providerId == QLatin1String("spicy");
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (fromSpicy && (lyrics.validUntilMs <= 0 || now >= lyrics.validUntilMs)) {
+        clearPendingProvisional();
+        clearRenderedLyrics();
+        return;
+    }
+
+    // If a provisional Line result arrives while the pipeline still has higher-priority
+    // or Syllable-capable providers in flight, hold it briefly so fast cache hits don't
+    // flicker before the Syllable upgrade arrives.
+    const bool upgradePossible = m_pipeline && m_pipeline->hasPotentialUpgrade(providerId, lyrics.type);
+    if (lyrics.type != LyricsType::Syllable && !m_lyrics.isUsable() && upgradePossible) {
+        const bool alreadyArmed = m_pendingProvisional.active && m_pendingProvisional.generation == generation;
+        m_pendingProvisional.generation = generation;
+        m_pendingProvisional.lyrics = lyrics;
+        m_pendingProvisional.providerId = providerId;
+        m_pendingProvisional.active = true;
+        if (!alreadyArmed) {
+            m_provisionalTimer.start(kProvisionalHoldbackMs);
+        }
+        return;
+    }
+
+    clearPendingProvisional();
+    commitPipelineLyrics(generation, lyrics, providerId);
+}
+
 void LrcApplet::onPipelineLookupFinished(quint64 generation)
 {
     if (generation != m_lookupGeneration || m_lyricsDiscarded || isCurrentTrackBlacklisted()) {
         return;
     }
 
+    if (m_pendingProvisional.active && m_pendingProvisional.generation == generation
+        && !m_manualCandidateSelected && !m_lyrics.isUsable()) {
+        const PendingProvisionalLyrics pending = m_pendingProvisional;
+        clearPendingProvisional();
+        commitPipelineLyrics(pending.generation, pending.lyrics, pending.providerId);
+    } else if (m_pendingProvisional.generation == generation) {
+        clearPendingProvisional();
+    }
+
     m_fetchingLrc = false;
     m_fetchingFromSpicy = false;
     m_lyricsLookupDone = true;
     updateSearchingLyricsState();
+    if (m_lyrics.isUsable() && !m_manualCandidateSelected) {
+        storeSessionLyrics(m_lastSearchRawMeta.title.isEmpty() ? currentTrackMetadata() : m_lastSearchRawMeta,
+                           m_lyrics, m_activeProviderId, m_fromSpicy);
+    }
 }
 
 void LrcApplet::onPipelineAllFailed(quint64 generation, MissingReason lastReason)
@@ -2330,6 +2615,7 @@ void LrcApplet::onPipelineAllFailed(quint64 generation, MissingReason lastReason
         return;
     }
 
+    clearPendingProvisional();
     m_fetchingLrc = false;
     m_fetchingFromSpicy = false;
     m_missingReason = lastReason;
@@ -2340,6 +2626,7 @@ void LrcApplet::onPipelineAllFailed(quint64 generation, MissingReason lastReason
         fetchLrcLyrics(false);
     } else {
         m_lyricsLookupDone = true;
+        storeSessionLyricsMissing(m_lastSearchRawMeta.title.isEmpty() ? currentTrackMetadata() : m_lastSearchRawMeta, lastReason);
         if (m_playing && !m_pauseHidden) {
             m_wordTimer.start(kIdleTickMs);
         } else {
@@ -2393,6 +2680,7 @@ void LrcApplet::setProviderEnabled(const QString &id, bool enabled)
         config().group(s_configGroup).writeEntry(QStringLiteral("useSpicyLyrics"), enabled);
     }
     saveProviderConfig();
+    clearSessionLyricsCache();
     if (m_started && !m_trackTitle.isEmpty()) {
         m_lyricsLookupDone = false;
         requestLyrics();
@@ -2409,6 +2697,7 @@ void LrcApplet::moveProviderUp(int index)
         order.swapItemsAt(index, index - 1);
         m_pipeline->setProviderOrder(order);
         saveProviderConfig();
+        clearSessionLyricsCache();
         if (m_started && !m_trackTitle.isEmpty()) {
             m_lyricsLookupDone = false;
             requestLyrics();
@@ -2426,6 +2715,7 @@ void LrcApplet::moveProviderDown(int index)
         order.swapItemsAt(index, index + 1);
         m_pipeline->setProviderOrder(order);
         saveProviderConfig();
+        clearSessionLyricsCache();
         if (m_started && !m_trackTitle.isEmpty()) {
             m_lyricsLookupDone = false;
             requestLyrics();
@@ -2590,6 +2880,7 @@ void LrcApplet::onSpicyLoaded(const QString &trackId, const Lyrics &lyrics)
         m_wordTimer.start(m_playing ? kWordTickMs : kIdleTickMs);
         updateWord();
     }
+    storeSessionLyrics(currentTrackMetadata(), lyrics, QStringLiteral("spicy"), true);
     updateSearchingLyricsState();
     Q_EMIT lyricsChanged();
 }
@@ -2649,6 +2940,7 @@ void LrcApplet::onLrclibLoaded(const QString &key, const Lyrics &lyrics)
         m_wordTimer.start(m_playing ? kWordTickMs : kIdleTickMs);
         updateWord();
     }
+    storeSessionLyrics(currentTrackMetadata(), lyrics, QStringLiteral("lrclib"), false);
     updateSearchingLyricsState();
     Q_EMIT lyricsChanged();
 }
@@ -2722,11 +3014,29 @@ void LrcApplet::onPositionFetched()
     watcher->deleteLater();
 
     if (reply.isError() || !reply.value().isValid()) {
+        if (m_pendingUnpauseReveal) {
+            m_pendingUnpauseReveal = false;
+            if (m_playing && m_pauseHidden) {
+                m_pauseHidden = false;
+                Q_EMIT pauseHiddenChanged();
+                if (m_lyrics.isUsable() && m_positionValid) {
+                    m_wordTimer.start(kWordTickMs);
+                    updateWord();
+                }
+            }
+        }
         return;
     }
 
     const qint64 positionUs = reply.value().toLongLong();
     if (positionUs < 0) {
+        if (m_pendingUnpauseReveal) {
+            m_pendingUnpauseReveal = false;
+            if (m_playing && m_pauseHidden) {
+                m_pauseHidden = false;
+                Q_EMIT pauseHiddenChanged();
+            }
+        }
         return;
     }
 
@@ -2744,7 +3054,7 @@ void LrcApplet::onPositionFetched()
         || (qAbs(reportedMs - m_prevTrackLastPositionMs) <= 3500);
     const bool staleAfterTrackChange = (m_trackJustChanged && reportedMs > 2500 && nearPrevTrackPos);
     if (exceedsDuration || staleAfterTrackChange) {
-        const int maxRetries = exceedsDuration ? 10 : 6;
+        const int maxRetries = exceedsDuration ? 10 : (m_prevTrackLastPositionMs > 2500 ? 12 : 6);
         if (++m_trackChangeRetries <= maxRetries) {
             QTimer::singleShot(50, this, [this] {
                 m_positionRetries.invalidate();
@@ -2836,6 +3146,14 @@ void LrcApplet::onPositionFetched()
             if (wasInvalidZero || m_zeroPositionPolls == 3) {
                 m_lastSyncStateSaveTimer.start();
                 saveSyncState();
+            }
+            if (m_pendingUnpauseReveal) {
+                m_pendingUnpauseReveal = false;
+                if (m_playing && m_pauseHidden) {
+                    m_pauseHidden = false;
+                    Q_EMIT pauseHiddenChanged();
+                    m_wordTimer.start(m_lyrics.isUsable() ? kWordTickMs : kIdleTickMs);
+                }
             }
             if (m_lyrics.isUsable() && !m_pauseHidden) {
                 updateWord();
@@ -2941,6 +3259,15 @@ void LrcApplet::onPositionFetched()
 
     Q_EMIT playbackPositionChanged();
 
+    if (m_pendingUnpauseReveal) {
+        m_pendingUnpauseReveal = false;
+        if (m_playing && m_pauseHidden) {
+            m_pauseHidden = false;
+            Q_EMIT pauseHiddenChanged();
+            m_wordTimer.start(m_lyrics.isUsable() ? kWordTickMs : kIdleTickMs);
+        }
+    }
+
     if (m_lyrics.isUsable() && !m_pauseHidden) {
         updateWord();
     }
@@ -3041,9 +3368,12 @@ void LrcApplet::onPlayerSeeked(qint64 positionUs)
         });
     }
 
-    if (m_pauseHidden) {
-        m_pauseHidden = false;
-        Q_EMIT pauseHiddenChanged();
+    if (m_pauseHidden || m_pendingUnpauseReveal) {
+        m_pendingUnpauseReveal = false;
+        if (m_pauseHidden) {
+            m_pauseHidden = false;
+            Q_EMIT pauseHiddenChanged();
+        }
         if (m_playingKnown && !m_playing && m_pauseHideDelay > 0) {
             m_pauseTimer.start(m_pauseHideDelay * 1000);
         }
@@ -3740,11 +4070,11 @@ void LrcApplet::updateWord()
         if (activeDiff) {
             Q_EMIT activeChanged();
         }
-        if (textDiff || lineChanged) {
-            Q_EMIT textChanged();
-        }
         if (backingDiff || (lineChanged && !newBackingText.isEmpty())) {
             Q_EMIT backingChanged();
+        }
+        if (textDiff || lineChanged) {
+            Q_EMIT textChanged();
         }
         if (wordDiff || lineChanged) {
             Q_EMIT wordChanged();
@@ -4060,10 +4390,20 @@ void LrcApplet::probeCandidates()
     }
 }
 
+void LrcApplet::clearUserPausePin()
+{
+    m_userPausePending = false;
+    m_userPausePendingPlayer.clear();
+    m_userPausePendingTimer.invalidate();
+    m_userPausedPlayer.clear();
+    m_playingAtUserPause.clear();
+}
+
 void LrcApplet::sortCandidatesByScore()
 {
     if (m_candidates.isEmpty()) {
         m_candidateIndex = 0;
+        clearUserPausePin();
         return;
     }
 
@@ -4112,9 +4452,48 @@ void LrcApplet::sortCandidatesByScore()
     const bool bestIsPreferred = !m_preferredPlayer.isEmpty() && playerNameMatches(m_preferredPlayer, bestCandidate);
     const bool currentIsPreferred = !m_preferredPlayer.isEmpty() && playerNameMatches(m_preferredPlayer, m_player);
 
+    // Maintain the widget-UI pause pin: if the pinned player is gone or resumed, clear the pin.
+    // Also drop any background player from m_playingAtUserPause once it stops playing, so
+    // starting it again later counts as a deliberate new playback action.
+    if (!m_userPausedPlayer.isEmpty()) {
+        if (m_userPausedPlayer != m_player || currentIndex < 0 || currentIsPlaying) {
+            clearUserPausePin();
+        } else {
+            for (auto it = m_playingAtUserPause.begin(); it != m_playingAtUserPause.end(); ) {
+                if (!m_candidates.contains(*it) || !playing(*it)) {
+                    it = m_playingAtUserPause.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+
     bool takeBest = currentIndex < 0;
+    int targetIndex = 0;
     if (currentIndex >= 0) {
-        if (bestIsPlaying && !currentIsPlaying) {
+        const bool userPausedCurrent = !m_userPausedPlayer.isEmpty()
+            && m_userPausedPlayer == m_player
+            && !currentIsPlaying;
+        if (userPausedCurrent) {
+            // Keep focus on the player the user explicitly paused in the widget UI unless
+            // a *different* player that wasn't already playing starts playing now.
+            int newlyPlayingIdx = -1;
+            for (int i = 0; i < m_candidates.size(); ++i) {
+                const QString &cand = m_candidates.at(i);
+                if (cand != m_player && playing(cand) && !m_playingAtUserPause.contains(cand)) {
+                    newlyPlayingIdx = i;
+                    break;
+                }
+            }
+            if (newlyPlayingIdx >= 0) {
+                clearUserPausePin();
+                takeBest = true;
+                targetIndex = newlyPlayingIdx;
+            } else {
+                takeBest = false;
+            }
+        } else if (bestIsPlaying && !currentIsPlaying) {
             takeBest = true;
         } else if (bestIsPreferred && bestIsPlaying && !currentIsPreferred) {
             takeBest = true;
@@ -4133,9 +4512,13 @@ void LrcApplet::sortCandidatesByScore()
             const bool mirroringSameTrack = !activeSig.isEmpty() && activeSig == bestSig;
             takeBest = !mirroringSameTrack && (bestScore > currentScore + kPlayerSwitchMargin);
         } else {
-            takeBest = bestScore > 0 && bestCandidate != m_player;
+            // Neither current nor best is playing: stay on the current paused player as long
+            // as it still holds a track or positive music score instead of hopping to another
+            // paused background player.
+            const bool currentHasTrack = !m_trackTitle.isEmpty() || currentScore > 0;
+            takeBest = !currentHasTrack && bestScore > 0 && bestCandidate != m_player;
         }
-        m_candidateIndex = takeBest ? 0 : currentIndex;
+        m_candidateIndex = takeBest ? targetIndex : currentIndex;
     } else {
         m_candidateIndex = 0;
     }
@@ -4212,6 +4595,7 @@ void LrcApplet::unwatchPlayer()
 
 void LrcApplet::detachPlayer()
 {
+    clearUserPausePin();
     unwatchPlayer();
     clearDisplay();
     setPlayer(QString());
@@ -4219,6 +4603,9 @@ void LrcApplet::detachPlayer()
 
 void LrcApplet::watchPlayer()
 {
+    if (m_player != m_userPausedPlayer) {
+        clearUserPausePin();
+    }
     unwatchPlayer();
 
     if (m_player.isEmpty()) {
@@ -4284,6 +4671,9 @@ void LrcApplet::onAnyPlayerPropertiesChanged(const QString &interfaceName, const
     }
 
     if (!m_playing && changed.contains(QStringLiteral("Metadata"))) {
+        if (!m_userPausedPlayer.isEmpty() && m_userPausedPlayer == m_player) {
+            return;
+        }
         m_candidatesTimer.invalidate();
         refreshPlayerCandidates();
     }
@@ -4477,8 +4867,40 @@ void LrcApplet::applyPlayerProperties(const QVariantMap &properties, const QStri
 
     if (hasStatus) {
         const bool statusChanged = (!wasPlayingKnown || wasPlaying != nowPlaying);
+        const bool isStopped = statusStr.compare(QLatin1String("Stopped"), Qt::CaseInsensitive) == 0;
+        const bool isUserPauseTransition = (wasPlaying && !nowPlaying && !isStopped
+            && m_userPausePending
+            && m_userPausePendingPlayer == m_player
+            && m_userPausePendingTimer.isValid()
+            && m_userPausePendingTimer.elapsed() <= kUserPausePendingWindowMs);
+        if (isUserPauseTransition) {
+            m_userPausePending = false;
+            m_userPausePendingPlayer.clear();
+            m_userPausePendingTimer.invalidate();
+            m_userPausedPlayer = m_player;
+            m_playingAtUserPause.clear();
+            for (auto it = m_playerPlaying.constBegin(); it != m_playerPlaying.constEnd(); ++it) {
+                if (it.value() && it.key() != m_player) {
+                    m_playingAtUserPause.insert(it.key());
+                }
+            }
+        } else if (nowPlaying || isStopped) {
+            clearUserPausePin();
+        }
+
+        const bool isSameTrackUnpause = (wasPlayingKnown && !wasPlaying && nowPlaying && !isStopped);
         const bool watcherJustStarted = m_positionWatcher && m_positionFetchTimer.isValid() && m_positionFetchTimer.elapsed() < 20;
-        if (statusChanged && !m_positionWatcher) {
+        if (isSameTrackUnpause && m_pauseHidden && !m_watchedService.isEmpty()) {
+            // Defer revealing lyrics until the fresh D-Bus position arrives so we never
+            // flash placeholderText or a stale pre-seek line on resume.
+            m_pendingUnpauseReveal = true;
+            m_positionValid = false;
+            m_positionRetries.invalidate();
+        } else if (isSameTrackUnpause && m_positionValid) {
+            // Keep the last known position valid during short pause->play resume while
+            // snapping cleanly when requestFreshPosition() replies (~1ms).
+            m_snapNextPositionFetch = true;
+        } else if (statusChanged && !m_positionWatcher) {
             m_positionValid = false;
             m_positionRetries.invalidate();
         } else if (wasPlayingKnown && wasPlaying != nowPlaying && !watcherJustStarted) {
@@ -4491,14 +4913,18 @@ void LrcApplet::applyPlayerProperties(const QVariantMap &properties, const QStri
         }
         setPlaying(nowPlaying, true);
         if (statusChanged) {
-            requestPosition();
+            if (isSameTrackUnpause) {
+                requestFreshPosition();
+            } else {
+                requestPosition();
+            }
         }
 
-        if (statusStr.compare(QLatin1String("Stopped"), Qt::CaseInsensitive) == 0) {
+        if (isStopped) {
             clearDisplay();
         }
 
-        if ((wasPlaying && !nowPlaying) || statusStr.compare(QLatin1String("Stopped"), Qt::CaseInsensitive) == 0) {
+        if ((wasPlaying && !nowPlaying && !isUserPauseTransition) || isStopped) {
             m_candidatesTimer.invalidate();
             considerPlayerSwitch();
         }
@@ -4854,6 +5280,7 @@ bool LrcApplet::applyCandidateLyrics(const Lyrics &lyrics, const QString &provid
         return false;
     }
 
+    clearPendingProvisional();
     if (m_pipeline) {
         m_pipeline->cancel();
     }
@@ -4863,6 +5290,7 @@ bool LrcApplet::applyCandidateLyrics(const Lyrics &lyrics, const QString &provid
     m_fetchingFromSpicy = false;
     m_fetchingLrc = false;
     m_lyricsLookupDone = true;
+    updateSearchingLyricsState();
 
     m_currentCandidateId = candidateId;
     m_activeProviderId = providerId;

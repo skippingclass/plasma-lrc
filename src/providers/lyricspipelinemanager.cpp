@@ -91,6 +91,33 @@ QString LyricsPipelineManager::currentProviderId() const
     return m_bestProviderId;
 }
 
+bool LyricsPipelineManager::hasPotentialUpgrade(const QString &providerId, LyricsType quality) const
+{
+    if (!m_isLookupActive || quality == LyricsType::Syllable) {
+        return false;
+    }
+    int resolvedPriority = -1;
+    for (const auto &cand : m_candidates) {
+        if (cand.provider && cand.provider->id() == providerId) {
+            resolvedPriority = cand.priority;
+            break;
+        }
+    }
+    if (resolvedPriority < 0) {
+        return false;
+    }
+    for (const auto &cand : m_candidates) {
+        if (cand.completed || !cand.provider || cand.provider->id() == providerId) {
+            continue;
+        }
+        const bool canWord = cand.provider->capabilities().testFlag(LyricsProvider::Capability::WordSync);
+        if (canWord || cand.priority < resolvedPriority) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void LyricsPipelineManager::invalidateCaches(const TrackMetadata &meta)
 {
     for (LyricsProvider *p : m_providers) {

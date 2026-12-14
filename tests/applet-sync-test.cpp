@@ -33,15 +33,27 @@
 class FakeSettingsProvider : public LyricsProvider
 {
 public:
-    explicit FakeSettingsProvider(QString id = QStringLiteral("settings-test"))
+    explicit FakeSettingsProvider(QString id = QStringLiteral("settings-test"),
+                                  Capabilities caps = Capability::LineSync)
         : m_id(std::move(id))
+        , m_caps(caps)
     {
     }
     ~FakeSettingsProvider() override = default;
 
     QString id() const override { return m_id; }
     QString displayName() const override { return QStringLiteral("Settings Test Provider"); }
-    Capabilities capabilities() const override { return Capability::LineSync; }
+    Capabilities capabilities() const override { return m_caps; }
+
+    void emitLoaded(quint64 generation, const Lyrics &lyrics)
+    {
+        Q_EMIT lyricsLoaded(generation, lyrics, m_id);
+    }
+
+    void emitFailed(quint64 generation, MissingReason reason)
+    {
+        Q_EMIT lyricsFailed(generation, reason, m_id);
+    }
 
     bool isEnabled() const override { return m_enabled; }
 
@@ -70,6 +82,7 @@ public:
 
 private:
     QString m_id;
+    Capabilities m_caps = Capability::LineSync;
 };
 
 class LrcAppletSyncTest
@@ -3768,6 +3781,231 @@ public:
                   syncFixWidget.player() == QStringLiteral("playerctld")
                       && syncFixWidget.m_watchedService == QStringLiteral("org.mpris.MediaPlayer2.playerctld")
                       && syncFixWidget.trackTitle() == QStringLiteral("breesh breesh"));
+        }
+
+        // v1.11.2: Player selection stability on pause, widget-UI pause pin,
+        // session lyrics cache across player switches, provisional holdback, and flicker guards.
+        {
+            // 1. Pausing with two idle/paused players stays on the current player instead of jumping to higher-scored paused player.
+            LrcApplet playerSelWidget(nullptr, KPluginMetaData(), {});
+            for (auto *source : playerSelWidget.m_pipeline->allProviders()) {
+                source->setEnabled(false);
+            }
+            playerSelWidget.m_player = QStringLiteral("feishin");
+            playerSelWidget.m_watchedService = QStringLiteral("org.mpris.MediaPlayer2.feishin");
+            playerSelWidget.m_playing = false;
+            playerSelWidget.m_playingKnown = true;
+            playerSelWidget.m_trackTitle = QStringLiteral("moral oral");
+            playerSelWidget.m_trackArtist = QStringLiteral("bleood");
+            playerSelWidget.m_candidates = {QStringLiteral("spotify"), QStringLiteral("feishin")};
+            playerSelWidget.m_busPlayers = playerSelWidget.m_candidates;
+            playerSelWidget.m_playerPlaying = {{QStringLiteral("spotify"), false}, {QStringLiteral("feishin"), false}};
+            playerSelWidget.m_playerScores = {{QStringLiteral("spotify"), 8}, {QStringLiteral("feishin"), 5}};
+            playerSelWidget.sortCandidatesByScore();
+            check("v1.11.2: paused current player with track is not abandoned for another paused player",
+                  playerSelWidget.player() == QStringLiteral("feishin")
+                      && playerSelWidget.m_watchedService == QStringLiteral("org.mpris.MediaPlayer2.feishin")
+                      && playerSelWidget.trackTitle() == QStringLiteral("moral oral"));
+
+            // 2. Pausing via widget UI (togglePlayPause) pins the player even when a background player is already playing,
+            //    and releases the pin when a *newly* playing player starts or when the pinned player resumes.
+            playerSelWidget.m_playing = true;
+            playerSelWidget.m_playingKnown = true;
+            playerSelWidget.m_candidates = {QStringLiteral("chromium"), QStringLiteral("spotify"), QStringLiteral("feishin")};
+            playerSelWidget.m_busPlayers = playerSelWidget.m_candidates;
+            playerSelWidget.m_playerPlaying = {
+                {QStringLiteral("chromium"), true},
+                {QStringLiteral("spotify"), false},
+                {QStringLiteral("feishin"), true}
+            };
+            playerSelWidget.m_playerScores = {
+                {QStringLiteral("chromium"), 8},
+                {QStringLiteral("spotify"), 7},
+                {QStringLiteral("feishin"), 9}
+            };
+            playerSelWidget.togglePlayPause();
+            playerSelWidget.applyPlayerProperties({{QStringLiteral("PlaybackStatus"), QStringLiteral("Paused")}}, {});
+            check("v1.11.2: widget-UI pause pins current player and snapshots already-playing background players",
+                  playerSelWidget.m_userPausedPlayer == QStringLiteral("feishin")
+                      && playerSelWidget.m_playingAtUserPause.contains(QStringLiteral("chromium"))
+                      && !playerSelWidget.m_playingAtUserPause.contains(QStringLiteral("spotify")));
+
+            playerSelWidget.sortCandidatesByScore();
+            check("v1.11.2: widget-UI pause does not jump to already-playing background player",
+                  playerSelWidget.player() == QStringLiteral("feishin")
+                      && playerSelWidget.m_watchedService == QStringLiteral("org.mpris.MediaPlayer2.feishin"));
+
+            // Another player (spotify) newly starts playing -> releases pin and switches to spotify.
+            playerSelWidget.m_playerPlaying[QStringLiteral("spotify")] = true;
+            playerSelWidget.m_playerScores[QStringLiteral("spotify")] = 13;
+            playerSelWidget.sortCandidatesByScore();
+            check("v1.11.2: newly started player releases widget-UI pause pin and takes focus",
+                  playerSelWidget.player() == QStringLiteral("spotify")
+                      && playerSelWidget.m_userPausedPlayer.isEmpty());
+
+            // 3. Session lyrics cache prevents re-searching across two-player switches, invalidates on retry/clearCache,
+            //    and never reuses expired Spicy entries.
+            LrcApplet cacheWidget(nullptr, KPluginMetaData(), {});
+            for (auto *source : cacheWidget.m_pipeline->allProviders()) {
+                source->setEnabled(false);
+            }
+            auto *cacheProv = new FakeSettingsProvider(QStringLiteral("cache-test"), LyricsProvider::Capability::LineSync);
+            cacheProv->setParent(cacheWidget.m_pipeline);
+            cacheWidget.m_pipeline->registerProvider(cacheProv);
+            cacheWidget.m_pipeline->setProviderOrder({cacheProv->id()});
+            cacheWidget.m_watchedService = QStringLiteral("org.mpris.MediaPlayer2.feishin");
+            cacheWidget.m_player = QStringLiteral("feishin");
+            cacheWidget.m_playing = true;
+            cacheWidget.m_playingKnown = true;
+
+            const QVariantMap trackA = {
+                {QStringLiteral("xesam:title"), QStringLiteral("moral oral")},
+                {QStringLiteral("xesam:artist"), QStringList{QStringLiteral("bleood")}},
+                {QStringLiteral("mpris:length"), qint64(159000000)},
+                {QStringLiteral("mpris:trackid"), QStringLiteral("/org/feishin/track/1")}
+            };
+            cacheWidget.applyMetadata(trackA);
+            check("v1.11.2: initial track triggers 1 provider lookup", cacheProv->requestCalls == 1);
+
+            Lyrics cachedLrc;
+            cachedLrc.type = LyricsType::Line;
+            LyricLine cl0;
+            cl0.text = QStringLiteral("I don't even need no prop");
+            cl0.startMs = 0;
+            cl0.endMs = 10000;
+            cachedLrc.lines = {cl0};
+            cacheProv->emitLoaded(cacheProv->lastGeneration, cachedLrc);
+            check("v1.11.2: initial lookup resolved and cached",
+                  cacheWidget.hasLyrics() && cacheWidget.fullLyrics() == cl0.text);
+
+            // Switch away to Player B (wipes m_lyrics via clearDisplay), then switch back to Player A with the same track.
+            cacheWidget.clearDisplay();
+            check("v1.11.2: clearDisplay clears active lyrics", !cacheWidget.hasLyrics());
+            cacheWidget.applyMetadata(trackA);
+            check("v1.11.2: returning to same track restores lyrics from session cache without re-searching",
+                  cacheProv->requestCalls == 1
+                      && cacheWidget.hasLyrics()
+                      && cacheWidget.fullLyrics() == cl0.text
+                      && !cacheWidget.isSearchingLyrics());
+
+            // retryLyricsSearch invalidates session cache and re-queries.
+            cacheWidget.retryLyricsSearch();
+            check("v1.11.2: retryLyricsSearch invalidates session cache and triggers fresh lookup",
+                  cacheProv->requestCalls == 2);
+
+            // Re-populate and verify clearCache wipes session cache.
+            cacheProv->emitLoaded(cacheProv->lastGeneration, cachedLrc);
+            cacheWidget.clearCache();
+            cacheWidget.clearDisplay();
+            cacheWidget.applyMetadata(trackA);
+            check("v1.11.2: clearCache wipes session lyrics cache", cacheProv->requestCalls == 3);
+
+            // Expired Spicy lyrics in session cache are never reused.
+            Lyrics expiredSpicy = cachedLrc;
+            expiredSpicy.validUntilMs = QDateTime::currentMSecsSinceEpoch() + 5000;
+            TrackMetadata spicyMeta = cacheWidget.currentTrackMetadata();
+            cacheWidget.storeSessionLyrics(spicyMeta, expiredSpicy, QStringLiteral("spicy"), true);
+            cacheWidget.m_sessionLyricsCache.last().lyrics.validUntilMs = QDateTime::currentMSecsSinceEpoch() - 1000;
+            check("v1.11.2: expired Spicy session cache entry is rejected", !cacheWidget.restoreSessionLyrics(spicyMeta));
+
+            // 4. Provisional holdback: fast Line held while WordSync provider is in flight -> Syllable arrives cleanly
+            //    with a single lyricsChanged notification (no Line->Syllable flicker).
+            LrcApplet holdWidget(nullptr, KPluginMetaData(), {});
+            for (auto *source : holdWidget.m_pipeline->allProviders()) {
+                source->setEnabled(false);
+            }
+            auto *fastLine = new FakeSettingsProvider(QStringLiteral("fast-line"), LyricsProvider::Capability::LineSync);
+            auto *slowWord = new FakeSettingsProvider(QStringLiteral("slow-word"), LyricsProvider::Capability::WordSync);
+            fastLine->setParent(holdWidget.m_pipeline);
+            slowWord->setParent(holdWidget.m_pipeline);
+            holdWidget.m_pipeline->registerProvider(fastLine);
+            holdWidget.m_pipeline->registerProvider(slowWord);
+            holdWidget.m_pipeline->setProviderOrder({fastLine->id(), slowWord->id()});
+            holdWidget.m_watchedService = QStringLiteral("org.mpris.MediaPlayer2.holdtest");
+            holdWidget.m_player = QStringLiteral("holdtest");
+            holdWidget.m_playing = true;
+            holdWidget.m_playingKnown = true;
+            holdWidget.m_positionValid = true;
+            holdWidget.m_positionBaseMs = 2000;
+
+            int holdLyricsChangedCount = 0;
+            QObject::connect(&holdWidget, &LrcApplet::lyricsChanged, [&] { ++holdLyricsChangedCount; });
+            holdWidget.applyMetadata({
+                {QStringLiteral("xesam:title"), QStringLiteral("Holdback Song")},
+                {QStringLiteral("xesam:artist"), QStringList{QStringLiteral("Artist")}},
+                {QStringLiteral("mpris:length"), qint64(180000000)}
+            });
+            holdLyricsChangedCount = 0; // ignore clearDisplay/clearLyrics signals during track transition
+
+            Lyrics fastLineRes;
+            fastLineRes.type = LyricsType::Line;
+            LyricLine fl0; fl0.text = QStringLiteral("Provisional line"); fl0.startMs = 0; fl0.endMs = 10000;
+            fastLineRes.lines = {fl0};
+            fastLine->emitLoaded(fastLine->lastGeneration, fastLineRes);
+            check("v1.11.2: provisional Line is held back while WordSync provider is still in flight",
+                  holdWidget.m_pendingProvisional.active && holdWidget.m_provisionalTimer.isActive()
+                      && !holdWidget.hasLyrics() && holdLyricsChangedCount == 0);
+
+            Lyrics slowWordRes;
+            slowWordRes.type = LyricsType::Syllable;
+            LyricLine swl0; swl0.text = QStringLiteral("Upgraded syllable line"); swl0.startMs = 0; swl0.endMs = 10000;
+            LyricWord lw0; lw0.text = QStringLiteral("Upgraded"); lw0.startMs = 0; lw0.endMs = 5000; lw0.textStart = 0; lw0.textEnd = 8; lw0.groupStart = 0; lw0.groupEnd = 8;
+            swl0.words = {lw0};
+            slowWordRes.lines = {swl0};
+            slowWord->emitLoaded(slowWord->lastGeneration, slowWordRes);
+            check("v1.11.2: Syllable arrival cancels holdback and renders once with no provisional flash",
+                  !holdWidget.m_pendingProvisional.active && !holdWidget.m_provisionalTimer.isActive()
+                      && holdWidget.isWordSynced() && holdWidget.fullLyrics() == swl0.text
+                      && holdLyricsChangedCount == 1);
+
+            // When WordSync fails before timer expires, held provisional Line commits immediately on lookupFinished.
+            holdWidget.applyMetadata({
+                {QStringLiteral("xesam:title"), QStringLiteral("Holdback Fallback Song")},
+                {QStringLiteral("xesam:artist"), QStringList{QStringLiteral("Artist")}},
+                {QStringLiteral("mpris:length"), qint64(180000000)}
+            });
+            holdLyricsChangedCount = 0;
+            fastLine->emitLoaded(fastLine->lastGeneration, fastLineRes);
+            check("v1.11.2: fallback test holds provisional Line before WordSync finishes",
+                  holdWidget.m_pendingProvisional.active && !holdWidget.hasLyrics());
+            slowWord->emitFailed(slowWord->lastGeneration, MissingReason::NotFound);
+            check("v1.11.2: WordSync failure commits held provisional Line immediately on lookupFinished",
+                  !holdWidget.m_pendingProvisional.active && !holdWidget.m_provisionalTimer.isActive()
+                      && holdWidget.hasLyrics() && holdWidget.fullLyrics() == fl0.text
+                      && holdLyricsChangedCount == 1);
+
+            // 5. nextTrack() + applyMetadata() preserves m_prevTrackLastPositionMs and unpause guards prevent blanking.
+            holdWidget.m_positionValid = true;
+            holdWidget.m_positionBaseMs = 45000;
+            holdWidget.m_positionClock.invalidate();
+            holdWidget.nextTrack();
+            holdWidget.applyMetadata({
+                {QStringLiteral("xesam:title"), QStringLiteral("After Skip Song")},
+                {QStringLiteral("xesam:artist"), QStringList{QStringLiteral("Artist")}},
+                {QStringLiteral("mpris:length"), qint64(180000000)}
+            });
+            check("v1.11.2: nextTrack followed by Metadata preserves prevTrackLastPositionMs",
+                  holdWidget.m_prevTrackLastPositionMs == 45000);
+
+            // Same-track unpause while visible keeps m_positionValid and arms snapNextPositionFetch.
+            holdWidget.m_playing = false;
+            holdWidget.m_playingKnown = true;
+            holdWidget.m_pauseHidden = false;
+            holdWidget.m_positionValid = true;
+            holdWidget.m_positionBaseMs = 12000;
+            holdWidget.m_snapNextPositionFetch = false;
+            holdWidget.applyPlayerProperties({{QStringLiteral("PlaybackStatus"), QStringLiteral("Playing")}}, {});
+            check("v1.11.2: short-pause resume preserves m_positionValid and arms snapNextPositionFetch",
+                  holdWidget.m_positionValid && holdWidget.m_snapNextPositionFetch && !holdWidget.m_pendingUnpauseReveal);
+
+            // Same-track unpause while pauseHidden defers reveal until fresh D-Bus position reply.
+            holdWidget.m_playing = false;
+            holdWidget.m_playingKnown = true;
+            holdWidget.m_pauseHidden = true;
+            holdWidget.m_positionValid = true;
+            holdWidget.applyPlayerProperties({{QStringLiteral("PlaybackStatus"), QStringLiteral("Playing")}}, {});
+            check("v1.11.2: pause-hidden resume defers reveal until position arrives",
+                  holdWidget.m_pendingUnpauseReveal && holdWidget.isPauseHidden());
         }
 
         widget.m_watchedService.clear();
