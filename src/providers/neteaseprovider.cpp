@@ -269,6 +269,12 @@ void NeteaseProvider::handleLyricsReply(const QByteArray &data)
     if (!parsed || !lyrics.isUsable()) {
         const quint64 gen = m_currentGeneration;
         cancel();
+        if (lyrics.isStatic()) {
+            lyrics.attribution = QStringLiteral("NetEase (网易云音乐)");
+            lyrics.attributionData.provider = QStringLiteral("NetEase");
+            lyrics.attributionData.providerUrl = QStringLiteral("https://music.163.com");
+            Q_EMIT staticLyricsAvailable(gen, lyrics, id());
+        }
         Q_EMIT lyricsFailed(gen, MissingReason::Unsynced, id());
         return;
     }
@@ -434,7 +440,7 @@ void NeteaseProvider::fetchCandidateLyrics(const QString &candidateId, quint64 f
             return;
         }
 
-        if (parsed && lyrics.isUsable()) {
+        if ((parsed && lyrics.isUsable()) || lyrics.isStatic()) {
             lyrics.attribution = QStringLiteral("NetEase (网易云音乐)");
             lyrics.attributionData.provider = QStringLiteral("NetEase");
             lyrics.attributionData.providerUrl = QStringLiteral("https://music.163.com");

@@ -42,6 +42,7 @@ public:
 
     static int scoreSearchMatch(const QJsonObject &cand, qint64 targetDurationMs, const QString &expectedTitle = QString(), const QString &expectedArtist = QString());
     static bool parseCandidate(const QJsonObject &cand, Lyrics *lyrics, qint64 trackDurationMs = 0, const QString &expectedTitle = QString(), const QString &expectedArtist = QString(), bool *outLimitExceeded = nullptr);
+    static bool parseStaticCandidate(const QJsonObject &cand, Lyrics *lyrics, qint64 trackDurationMs = 0, const QString &expectedTitle = QString(), const QString &expectedArtist = QString(), bool *outLimitExceeded = nullptr);
     static bool isDurationCompatible(double candDurationSec, qint64 targetDurationMs);
     static double maxAllowedDurationDiffSec(qint64 targetDurationMs);
     static bool validateCandidateIdentity(const QJsonObject &cand, const QString &expectedTitle, const QString &expectedArtist);
@@ -61,6 +62,7 @@ public:
 
 Q_SIGNALS:
     void loaded(const QString &requestKey, const Lyrics &lyrics);
+    void staticLoaded(const QString &requestKey, const Lyrics &lyrics);
     void missing(const QString &requestKey, MissingReason reason = MissingReason::NotFound);
     void candidateSearchFailed(quint64 searchId, MissingReason reason, int retryAfterSec);
     void candidatesFound(quint64 searchId, const QList<LyricCandidate> &candidates);
@@ -107,6 +109,8 @@ private:
 
     QJsonObject m_bestCandidate;
     int m_bestScore = -1;
+    QJsonObject m_bestStaticCandidate;
+    int m_bestStaticScore = -1;
     QString m_lastCacheStatus;
     QString m_lastRejectionReason;
 };

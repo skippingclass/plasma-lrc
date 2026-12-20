@@ -35,28 +35,61 @@ PlasmoidItem {
 
     property string displayedLyric: ""
     property string displayedBacking: ""
+    property string transientHudText: ""
     property int displayedLineIndex: -1
     property int wordStart: 0
     property int wordEnd: 0
     property int sungEnd: 0
+    property real wordProgress: 0.0
     property int backingWordStart: 0
     property int backingWordEnd: 0
     property int backingSungEnd: 0
 
+    readonly property bool smoothFillActive: Plasmoid.wordStyle === 5 && Plasmoid.wordSynced
+
+    readonly property font panelBaseFont: {
+        const base = Kirigami.Theme.defaultFont;
+        const customFam = Plasmoid.panelFontFamily ? Plasmoid.panelFontFamily.trim() : "";
+        const scale = (Plasmoid.panelFontScale && Plasmoid.panelFontScale !== 100) ? (Plasmoid.panelFontScale / 100.0) : 1.0;
+        if (customFam.length === 0 && scale === 1.0) {
+            return base;
+        }
+        return Qt.font({
+            family: customFam.length > 0 ? customFam : base.family,
+            pointSize: Math.max(6, (base.pointSize > 0 ? base.pointSize : 10) * scale),
+            weight: base.weight
+        });
+    }
+
+    Timer {
+        id: transientHudTimer
+        interval: 1400
+        repeat: false
+        onTriggered: root.transientHudText = ""
+    }
+
+    function showTransientHud(msg) {
+        root.transientHudText = msg;
+        transientHudTimer.restart();
+    }
+
     function syncDisplayedState() {
-        root.displayedLyric = root.lyricText;
-        root.displayedBacking = root.backingText;
+        const currentText = Plasmoid.text ? Plasmoid.text : "";
+        const currentBacking = (root.showBackingVocals && Plasmoid.backingText) ? Plasmoid.backingText : "";
+        root.displayedLyric = currentText;
+        root.displayedBacking = currentBacking;
         root.displayedLineIndex = Plasmoid.lineIndex;
         root.wordStart = (Plasmoid.wordStart !== undefined ? Plasmoid.wordStart : 0);
         root.wordEnd = (Plasmoid.wordEnd !== undefined ? Plasmoid.wordEnd : 0);
         root.sungEnd = (Plasmoid.sungEnd !== undefined ? Plasmoid.sungEnd : root.wordEnd);
+        root.wordProgress = (Plasmoid.wordProgress !== undefined ? Plasmoid.wordProgress : 0.0);
         const bwStart = (Plasmoid.backingWordStart !== undefined ? Plasmoid.backingWordStart : 0);
         const bwEnd = (Plasmoid.backingWordEnd !== undefined ? Plasmoid.backingWordEnd : 0);
-        const strippedWord = root.stripOuterBrackets(root.backingText, bwStart, bwEnd);
+        const strippedWord = root.stripOuterBrackets(currentBacking, bwStart, bwEnd);
         root.backingWordStart = strippedWord.start;
         root.backingWordEnd = strippedWord.end;
         const rawBgSung = (Plasmoid.backingSungEnd !== undefined ? Plasmoid.backingSungEnd : bwEnd);
-        root.backingSungEnd = root.stripOuterBrackets(root.backingText, 0, rawBgSung).end;
+        root.backingSungEnd = root.stripOuterBrackets(currentBacking, 0, rawBgSung).end;
     }
 
     function clearDisplayedState() {
@@ -66,6 +99,7 @@ PlasmoidItem {
         root.wordStart = 0;
         root.wordEnd = 0;
         root.sungEnd = 0;
+        root.wordProgress = 0.0;
         root.backingWordStart = 0;
         root.backingWordEnd = 0;
         root.backingSungEnd = 0;
@@ -101,6 +135,14 @@ PlasmoidItem {
             } else {
                 root.sungEnd = root.wordEnd;
             }
+            root.wordProgress = (Plasmoid.wordProgress !== undefined ? Plasmoid.wordProgress : 0.0);
+        }
+
+        function onWordProgressChanged() {
+            if (root.displayedLineIndex >= 0 && Plasmoid.lineIndex !== root.displayedLineIndex) {
+                return;
+            }
+            root.wordProgress = (Plasmoid.wordProgress !== undefined ? Plasmoid.wordProgress : 0.0);
         }
 
         function onBackingChanged() {
@@ -259,7 +301,7 @@ PlasmoidItem {
 
     function formatActiveWord(word) {
         const escaped = escapeHtml(word);
-        if (Plasmoid.wordStyle === 4) {
+        if (Plasmoid.wordStyle === 4 || Plasmoid.wordStyle === 5) {
             return "<font color=\"" + textColorHex + "\">" + escaped + "</font>";
         }
         if (Plasmoid.wordStyle === 3) {
@@ -293,7 +335,7 @@ PlasmoidItem {
         const suffix = (maxCharacters > 0 && text.length > maxCharacters) ? "…" : "";
         const visibleText = text.substring(0, limit);
 
-        if (Plasmoid.wordStyle === 4) {
+        if (Plasmoid.wordStyle === 4 || Plasmoid.wordStyle === 5) {
             if (!Plasmoid.wordSynced) {
                 return "<font color=\"" + textColorHex + "\">" + escapeHtml(visibleText + suffix) + "</font>";
             }
@@ -328,7 +370,7 @@ PlasmoidItem {
 
     function formatBackingWord(word) {
         const escaped = escapeHtml(word);
-        if (Plasmoid.wordStyle === 4 || Plasmoid.wordStyle === 3) {
+        if (Plasmoid.wordStyle === 4 || Plasmoid.wordStyle === 5 || Plasmoid.wordStyle === 3) {
             return "<font color=\"" + textColorHex + "\">" + escaped + "</font>";
         }
         if (Plasmoid.wordStyle === 1) {
@@ -356,7 +398,7 @@ PlasmoidItem {
         const suffix = (maxCharacters > 0 && cleanText.length > maxCharacters) ? "…" : "";
         const visibleText = cleanText.substring(0, limit);
 
-        if (Plasmoid.wordStyle === 4) {
+        if (Plasmoid.wordStyle === 4 || Plasmoid.wordStyle === 5) {
             const bgSungBoundary = Math.max(0, Math.min(root.backingSungEnd, limit));
             if (bgSungBoundary <= 0) {
                 return "<font color=\"" + faintGrayColorHex + "\">" + escapeHtml(visibleText + suffix) + "</font>";
@@ -386,7 +428,7 @@ PlasmoidItem {
         if (!Plasmoid.wordSynced) {
             return escapeHtml(lyricText);
         }
-        if (Plasmoid.wordStyle === 4) {
+        if (Plasmoid.wordStyle === 4 || Plasmoid.wordStyle === 5) {
             const liveSungEnd = (Plasmoid.sungEnd !== undefined ? Plasmoid.sungEnd : (Plasmoid.wordEnd !== undefined ? Plasmoid.wordEnd : 0));
             const sungBoundary = Math.max(0, Math.min(liveSungEnd, lyricText.length));
             const sung = "<font color=\"" + textColorHex + "\">" + escapeHtml(lyricText.substring(0, sungBoundary)) + "</font>";
@@ -448,10 +490,10 @@ PlasmoidItem {
 
     readonly property font lyricBelowFont: {
         if (!root.isLayoutBelow || !root.hasLyrics || !root.hasPanelCredit) {
-            return Kirigami.Theme.defaultFont;
+            return root.panelBaseFont;
         }
         if (defaultFontMetrics.height + creditRowHeight <= availPanelHeight) {
-            return Kirigami.Theme.defaultFont;
+            return root.panelBaseFont;
         }
         const sf = Kirigami.Theme.smallFont;
         const maxLyricHeight = Math.floor(availPanelHeight - creditRowHeight);
@@ -493,13 +535,13 @@ PlasmoidItem {
         if (!bg || bg.length === 0) return "";
         const formatted = formatBackingLine(bg);
         if (!formatted || formatted.length === 0) return "";
-        const baseColor = Plasmoid.wordStyle === 4 ? faintGrayColorHex : grayColorHex;
+        const baseColor = (Plasmoid.wordStyle === 4 || Plasmoid.wordStyle === 5) ? faintGrayColorHex : grayColorHex;
         return "&nbsp;&nbsp;<font size=\"-1\" color=\"" + baseColor + "\">" + formatted + "</font>";
     }
 
     FontMetrics {
         id: lyricFontMetrics
-        font: (root.hasBackingTwoRows) ? root.primaryTwoRowFont : ((root.isLayoutBelow && root.hasLyrics && root.hasPanelCredit) ? root.lyricBelowFont : Kirigami.Theme.defaultFont)
+        font: (root.hasBackingTwoRows) ? root.primaryTwoRowFont : ((root.isLayoutBelow && root.hasLyrics && root.hasPanelCredit) ? root.lyricBelowFont : root.panelBaseFont)
     }
 
     readonly property real lyricRowHeight: {
@@ -534,7 +576,7 @@ PlasmoidItem {
         PlasmaCore.Action {
             text: i18n("Open song lyrics…")
             icon.name: "text-x-generic"
-            enabled: Plasmoid.hasLyrics
+            enabled: Plasmoid.hasReadableLyrics
             onTriggered: lyricsWindow.openCurrentSnapshot()
         },
         PlasmaCore.Action {
@@ -630,6 +672,9 @@ PlasmoidItem {
         }
         if (Plasmoid.hasLyrics) {
             return i18n("via %1", sourceName);
+        }
+        if (Plasmoid.isStaticLyrics) {
+            return i18n("Unsynced lyrics via %1 (open in reader)", sourceName);
         }
         if (Plasmoid.hasSpotifyTrackId && Plasmoid.spicyConfigured) {
             if (Plasmoid.apiHasNoTimings) {
@@ -737,6 +782,38 @@ PlasmoidItem {
         Layout.preferredHeight: implicitHeight
         Layout.minimumHeight: implicitHeight
 
+        property double lastWheelTrackTime: 0
+
+        onWheel: function(wheel) {
+            const action = Plasmoid.wheelAction !== undefined ? Plasmoid.wheelAction : 0;
+            if (action === 0 || !Plasmoid.hasPlayer) {
+                wheel.accepted = false;
+                return;
+            }
+            const delta = wheel.angleDelta.y !== 0 ? wheel.angleDelta.y : wheel.angleDelta.x;
+            if (delta === 0) {
+                return;
+            }
+            if (action === 1) {
+                Plasmoid.adjustVolume(delta > 0 ? 0.05 : -0.05);
+                root.showTransientHud(delta > 0 ? i18n("Volume +5%") : i18n("Volume −5%"));
+            } else if (action === 2) {
+                const now = Date.now();
+                if (now - lastWheelTrackTime >= 250) {
+                    lastWheelTrackTime = now;
+                    if (delta > 0) {
+                        Plasmoid.previousTrack();
+                    } else {
+                        Plasmoid.nextTrack();
+                    }
+                }
+            } else if (action === 3) {
+                const nextOff = Plasmoid.nudgeSongOffset(delta > 0 ? 50 : -50);
+                root.showTransientHud(i18n("Offset: %1 ms", (nextOff > 0 ? "+" : "") + nextOff));
+            }
+            wheel.accepted = true;
+        }
+
         onClicked: function (mouse) {
             if (creditLabel.visible) {
                 const pt = creditLabel.mapFromItem(compactArea, mouse.x, mouse.y);
@@ -787,8 +864,11 @@ PlasmoidItem {
 
             TextMetrics {
                 id: lineMetrics
-                font: (root.isLayoutBelow && root.hasLyrics && root.hasPanelCredit) ? root.lyricBelowFont : Kirigami.Theme.defaultFont
+                font: (root.isLayoutBelow && root.hasLyrics && root.hasPanelCredit) ? root.lyricBelowFont : root.panelBaseFont
                 text: {
+                    if (root.transientHudText.length > 0) {
+                        return root.transientHudText;
+                    }
                     if (!root.hasLyrics) {
                         return root.plainLine(root.displayText);
                     }
@@ -843,10 +923,37 @@ PlasmoidItem {
                 Layout.alignment: Plasmoid.textAlignment === 1 ? (Qt.AlignLeft | Qt.AlignVCenter) :
                     (root.isLayoutBelow ? (Qt.AlignHCenter | Qt.AlignVCenter) : Qt.AlignCenter)
 
+                clip: root.smoothFillActive
+
+                readonly property bool useSmoothRow: root.transientHudText.length === 0
+                    && root.hasLyrics && root.smoothFillActive && root.displayedLyric.length > 0
+                readonly property string visiblePrimaryText: (root.maxCharacters > 0 && root.displayedLyric.length > root.maxCharacters)
+                    ? (root.displayedLyric.substring(0, root.maxCharacters) + "…")
+                    : root.displayedLyric
+
+                TextMetrics {
+                    id: activeWordMetrics
+                    font: lyricLabel.font
+                    text: lyricContainer.visiblePrimaryText.substring(
+                        Math.max(0, Math.min(root.wordStart, lyricContainer.visiblePrimaryText.length)),
+                        Math.max(0, Math.min(root.wordEnd, lyricContainer.visiblePrimaryText.length)))
+                }
+                TextMetrics {
+                    id: smoothPrefixMetrics
+                    font: lyricLabel.font
+                    text: lyricContainer.visiblePrimaryText.substring(0, Math.max(0, Math.min(
+                        root.wordEnd > root.wordStart ? root.wordStart : root.sungEnd,
+                        lyricContainer.visiblePrimaryText.length)))
+                }
+
                 PlasmaComponents3.Label {
                     id: lyricLabel
+                    visible: !lyricContainer.useSmoothRow
                     anchors.fill: parent
                     text: {
+                        if (root.transientHudText.length > 0) {
+                            return "<font color=\"" + root.highlightColorHex + "\"><b>" + root.escapeHtml(root.transientHudText) + "</b></font>";
+                        }
                         if (!root.hasLyrics) {
                             return root.escapeHtml(root.displayText);
                         }
@@ -867,12 +974,142 @@ PlasmoidItem {
                     textFormat: Text.StyledText
                     wrapMode: Text.NoWrap
                     maximumLineCount: 1
-                    font: (root.isLayoutBelow && root.hasLyrics && root.hasPanelCredit) ? root.lyricBelowFont : Kirigami.Theme.defaultFont
+                    font: (root.isLayoutBelow && root.hasLyrics && root.hasPanelCredit) ? root.lyricBelowFont : root.panelBaseFont
                     color: root.hasLyrics ? Kirigami.Theme.textColor : Kirigami.Theme.disabledTextColor
                     elide: Text.ElideRight
                     horizontalAlignment: Plasmoid.textAlignment === 1 ? Text.AlignLeft : Text.AlignHCenter
                     verticalAlignment: Text.AlignVCenter
                     opacity: 1.0
+                }
+
+                // Smooth left-to-right karaoke sweep row: base + clipped sweep share identical x:0 PlainText geometry
+                Row {
+                    id: smoothFillRow
+                    visible: lyricContainer.useSmoothRow
+                    height: parent.height
+                    y: 0
+                    x: (Plasmoid.textAlignment === 1 || implicitWidth >= parent.width)
+                        ? 0
+                        : Math.round((parent.width - implicitWidth) / 2)
+                    spacing: 0
+                    opacity: lyricLabel.opacity
+
+                    Item {
+                        id: smoothPrimaryStack
+                        width: smoothBaseLabel.implicitWidth
+                        height: parent.height
+
+                        PlasmaComponents3.Label {
+                            id: smoothBaseLabel
+                            x: 0
+                            y: 0
+                            height: parent.height
+                            text: lyricContainer.visiblePrimaryText
+                            textFormat: Text.PlainText
+                            font: lyricLabel.font
+                            color: Kirigami.Theme.disabledTextColor
+                            verticalAlignment: Text.AlignVCenter
+                            wrapMode: Text.NoWrap
+                        }
+
+                        Item {
+                            id: smoothSweepClip
+                            x: 0
+                            y: 0
+                            height: parent.height
+                            clip: true
+
+                            readonly property real rawSweepWidth: {
+                                const baseW = smoothPrefixMetrics.advanceWidth;
+                                const activeW = (root.wordEnd > root.wordStart)
+                                    ? activeWordMetrics.advanceWidth * root.wordProgress
+                                    : 0;
+                                return Math.max(0, Math.min(smoothBaseLabel.implicitWidth, baseW + activeW));
+                            }
+
+                            property int trackedLineIndex: -2
+                            property string trackedText: ""
+                            property int lastSungEnd: 0
+                            property real targetSweepWidth: 0
+                            property real renderedSweepWidth: 0
+
+                            function updateTargetSweep() {
+                                const raw = rawSweepWidth;
+                                const newLine = (trackedLineIndex !== root.displayedLineIndex) || (trackedText !== lyricContainer.visiblePrimaryText);
+                                if (newLine) {
+                                    trackedLineIndex = root.displayedLineIndex;
+                                    trackedText = lyricContainer.visiblePrimaryText;
+                                    lastSungEnd = root.sungEnd;
+                                    targetSweepWidth = raw;
+                                    renderedSweepWidth = raw;
+                                    return;
+                                }
+                                // Only allow backwards sweep on genuine seek-back; block micro-glitches / gap resets
+                                const seekedBack = (root.sungEnd < lastSungEnd) && (raw + 12 < targetSweepWidth);
+                                if (seekedBack) {
+                                    lastSungEnd = root.sungEnd;
+                                    targetSweepWidth = raw;
+                                    renderedSweepWidth = raw;
+                                } else {
+                                    if (root.sungEnd > lastSungEnd) {
+                                        lastSungEnd = root.sungEnd;
+                                    }
+                                    if (raw > targetSweepWidth) {
+                                        targetSweepWidth = raw;
+                                    }
+                                }
+                            }
+
+                            onRawSweepWidthChanged: updateTargetSweep()
+                            Component.onCompleted: updateTargetSweep()
+
+                            Connections {
+                                target: root
+                                function onDisplayedLineIndexChanged() { smoothSweepClip.updateTargetSweep(); }
+                                function onDisplayedLyricChanged() { smoothSweepClip.updateTargetSweep(); }
+                            }
+
+                            FrameAnimation {
+                                id: smoothSweepFrameAnim
+                                running: smoothFillRow.visible && Plasmoid.playing
+                                    && Math.abs(smoothSweepClip.targetSweepWidth - smoothSweepClip.renderedSweepWidth) > 0.35
+                                onTriggered: {
+                                    const diff = smoothSweepClip.targetSweepWidth - smoothSweepClip.renderedSweepWidth;
+                                    if (Math.abs(diff) <= 0.35) {
+                                        smoothSweepClip.renderedSweepWidth = smoothSweepClip.targetSweepWidth;
+                                    } else {
+                                        const dt = Math.min(0.05, Math.max(0.001, frameTime));
+                                        smoothSweepClip.renderedSweepWidth += diff * Math.min(1.0, dt * 32.0);
+                                    }
+                                }
+                            }
+
+                            width: Plasmoid.playing ? renderedSweepWidth : targetSweepWidth
+
+                            PlasmaComponents3.Label {
+                                x: 0
+                                y: 0
+                                width: smoothBaseLabel.implicitWidth
+                                height: parent.height
+                                text: lyricContainer.visiblePrimaryText
+                                textFormat: Text.PlainText
+                                font: lyricLabel.font
+                                color: Kirigami.Theme.textColor
+                                verticalAlignment: Text.AlignVCenter
+                                wrapMode: Text.NoWrap
+                            }
+                        }
+                    }
+
+                    PlasmaComponents3.Label {
+                        visible: root.showBackingVocals && root.displayedBacking.length > 0
+                        height: parent.height
+                        text: root.formatInlineBacking(root.displayedBacking)
+                        textFormat: Text.StyledText
+                        font: lyricLabel.font
+                        verticalAlignment: Text.AlignVCenter
+                        wrapMode: Text.NoWrap
+                    }
                 }
 
                 NumberAnimation {
@@ -986,6 +1223,10 @@ PlasmoidItem {
                     function onLyricTextChanged() {
                         if (!Plasmoid.active || !Plasmoid.fadeTransition) {
                             root.syncDisplayedState();
+                        } else if (root.displayedLineIndex >= 0
+                            && Plasmoid.lineIndex === root.displayedLineIndex
+                            && root.displayedLyric !== root.lyricText) {
+                            root.syncDisplayedState();
                         }
                     }
 
@@ -1072,6 +1313,7 @@ PlasmoidItem {
         artUrl: Plasmoid.artUrl
         playerName: Plasmoid.player
         hasPlayer: Plasmoid.hasPlayer
+        availablePlayers: Plasmoid.availablePlayers
         showTrackInfo: Plasmoid.showTrackInfo
         blurBackground: Plasmoid.popupBlurBackground
         roundedCorners: Plasmoid.popupRoundedCorners
@@ -1134,6 +1376,9 @@ PlasmoidItem {
                 if (Plasmoid.hasSpotifyTrackId && Plasmoid.spicyConfigured && Plasmoid.apiHasNoTimings) {
                     return i18n("No synchronized lyrics available");
                 }
+                if (Plasmoid.isStaticLyrics) {
+                    return i18n("Unsynced lyrics available — click Lyrics to read");
+                }
                 return i18n("No lyrics available for this track");
             }
             return i18n("No active player");
@@ -1148,6 +1393,9 @@ PlasmoidItem {
             if (Plasmoid.pauseHidden) {
                 return i18n("Lyrics hidden while paused");
             }
+            if (Plasmoid.isStaticLyrics) {
+                return i18n("Unsynced · via %1", root.sourceName);
+            }
             if (Plasmoid.hasLyrics && !root.hasCredit) {
                 return i18n("via %1", root.sourceName);
             }
@@ -1157,6 +1405,8 @@ PlasmoidItem {
             return "";
         }
         hasLyrics: Plasmoid.hasLyrics && !Plasmoid.pauseHidden && !Plasmoid.isLyricsDiscarded && !Plasmoid.isCurrentTrackBlacklisted
+        hasReadableLyrics: Plasmoid.hasReadableLyrics && !Plasmoid.isLyricsDiscarded && !Plasmoid.isCurrentTrackBlacklisted
+        isStaticLyrics: Plasmoid.isStaticLyrics
 
         attribution: Plasmoid.attribution
         attributionUrl: Plasmoid.attributionUrl
@@ -1173,6 +1423,8 @@ PlasmoidItem {
         onToggleShuffle: Plasmoid.toggleShuffle()
         onCycleLoopStatus: Plasmoid.cycleLoopStatus()
         onRaisePlayer: Plasmoid.raisePlayer()
+        onSelectPlayer: function(name) { Plasmoid.selectPlayer(name); }
+        onOpenChooseMatch: chooseMatchWindow.openWindow(Plasmoid)
 
         onToggleBlacklist: Plasmoid.toggleBlacklistCurrentTrack()
         onToggleDiscardLyrics: Plasmoid.toggleDiscardCurrentLyrics()
@@ -1185,7 +1437,7 @@ PlasmoidItem {
     TextMetrics {
         id: characterWidth
 
-        font: Kirigami.Theme.defaultFont
+        font: root.panelBaseFont
         text: "0"
     }
 }

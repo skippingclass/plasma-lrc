@@ -115,6 +115,16 @@ struct Lyrics
         return (type == LyricsType::Line || type == LyricsType::Syllable) && !lines.isEmpty();
     }
 
+    bool isStatic() const
+    {
+        return type == LyricsType::Static && !lines.isEmpty();
+    }
+
+    bool hasReadableText() const
+    {
+        return (isUsable() || isStatic()) && !lines.isEmpty();
+    }
+
     /// Index of the line that is being sung at @p positionMs, or -1.
     int lineAt(qint64 positionMs, int *nextLineIndex = nullptr) const
     {

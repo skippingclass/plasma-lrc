@@ -31,6 +31,7 @@ Item {
     property string artUrl: ""
     property string playerName: ""
     property bool hasPlayer: false
+    property var availablePlayers: []
     property bool showTrackInfo: true
     property bool blurBackground: true
     property bool roundedCorners: true
@@ -56,6 +57,8 @@ Item {
     /// Short status summary for the footer when attribution is hidden.
     property string statusText: ""
     property bool hasLyrics: true
+    property bool hasReadableLyrics: true
+    property bool isStaticLyrics: false
 
     /// Who the lyrics came from, when it is worth naming.
     property string attribution: ""
@@ -74,6 +77,8 @@ Item {
     signal toggleShuffle()
     signal cycleLoopStatus()
     signal raisePlayer()
+    signal selectPlayer(string playerName)
+    signal openChooseMatch()
 
     signal toggleBlacklist()
     signal toggleDiscardLyrics()
@@ -450,7 +455,43 @@ Item {
                                     hoverEnabled: true
                                     enabled: root.hasPlayer
                                     cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                                    onClicked: root.raisePlayer()
+                                    onClicked: {
+                                        if (root.availablePlayers && root.availablePlayers.length > 1) {
+                                            playerMenu.open();
+                                        } else {
+                                            root.raisePlayer();
+                                        }
+                                    }
+                                    PlasmaComponents3.ToolTip.text: (root.availablePlayers && root.availablePlayers.length > 1)
+                                        ? i18n("Switch media player")
+                                        : i18n("Raise media player")
+                                    PlasmaComponents3.ToolTip.visible: containsMouse && root.hasPlayer
+                                }
+
+                                PlasmaComponents3.Menu {
+                                    id: playerMenu
+                                    y: playerPill.height + 2
+
+                                    Instantiator {
+                                        model: root.availablePlayers
+                                        delegate: PlasmaComponents3.MenuItem {
+                                            required property var modelData
+                                            text: (modelData.playing ? "▶ " : "") + modelData.displayName
+                                            checkable: true
+                                            checked: modelData.active
+                                            onTriggered: root.selectPlayer(modelData.name)
+                                        }
+                                        onObjectAdded: function(index, object) { playerMenu.insertItem(index, object); }
+                                        onObjectRemoved: function(index, object) { playerMenu.removeItem(object); }
+                                    }
+
+                                    PlasmaComponents3.MenuSeparator {}
+
+                                    PlasmaComponents3.MenuItem {
+                                        text: i18n("Open current player")
+                                        icon.name: "window-new"
+                                        onTriggered: root.raisePlayer()
+                                    }
                                 }
                             }
                         }
@@ -797,17 +838,36 @@ Item {
                 PlasmaComponents3.ToolButton {
                     id: openLyricsBtn
                     icon.name: "text-x-generic"
+                    icon.width: Kirigami.Units.iconSizes.small
+                    icon.height: Kirigami.Units.iconSizes.small
                     text: i18n("Lyrics")
                     display: PlasmaComponents3.AbstractButton.IconOnly
-                    visible: root.hasLyrics
-                    PlasmaComponents3.ToolTip.text: i18n("Open song lyrics…")
+                    visible: root.hasReadableLyrics
+                    PlasmaComponents3.ToolTip.text: root.isStaticLyrics
+                        ? i18n("Open unsynced song lyrics…")
+                        : i18n("Open song lyrics…")
                     PlasmaComponents3.ToolTip.visible: hovered
                     onClicked: root.openSongLyrics()
                 }
 
                 PlasmaComponents3.ToolButton {
+                    id: chooseMatchBtn
+                    icon.name: "system-search"
+                    icon.width: Kirigami.Units.iconSizes.small
+                    icon.height: Kirigami.Units.iconSizes.small
+                    text: i18n("Choose match")
+                    display: PlasmaComponents3.AbstractButton.IconOnly
+                    visible: root.hasTrack
+                    PlasmaComponents3.ToolTip.text: i18n("Choose another match…")
+                    PlasmaComponents3.ToolTip.visible: hovered
+                    onClicked: root.openChooseMatch()
+                }
+
+                PlasmaComponents3.ToolButton {
                     id: retryBtn
                     icon.name: "view-refresh"
+                    icon.width: Kirigami.Units.iconSizes.small
+                    icon.height: Kirigami.Units.iconSizes.small
                     text: i18n("Retry")
                     display: PlasmaComponents3.AbstractButton.IconOnly
                     visible: root.hasTrack
@@ -819,6 +879,8 @@ Item {
                 PlasmaComponents3.ToolButton {
                     id: discardBtn
                     icon.name: root.isLyricsDiscarded ? "view-visible" : "view-hidden"
+                    icon.width: Kirigami.Units.iconSizes.small
+                    icon.height: Kirigami.Units.iconSizes.small
                     text: root.isLyricsDiscarded ? i18n("Restore") : i18n("Discard")
                     display: PlasmaComponents3.AbstractButton.IconOnly
                     visible: (root.hasLyrics || root.isLyricsDiscarded) && root.hasTrack
@@ -832,6 +894,8 @@ Item {
                 PlasmaComponents3.ToolButton {
                     id: blacklistBtn
                     icon.name: root.isBlacklisted ? "edit-undo" : "list-remove"
+                    icon.width: Kirigami.Units.iconSizes.small
+                    icon.height: Kirigami.Units.iconSizes.small
                     text: root.isBlacklisted ? i18n("Unblacklist") : i18n("Blacklist")
                     display: PlasmaComponents3.AbstractButton.IconOnly
                     visible: root.hasTrack

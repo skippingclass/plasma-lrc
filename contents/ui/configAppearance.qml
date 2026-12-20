@@ -33,8 +33,185 @@ KCM.SimpleKCM {
     property alias cfg_showBackingVocals: showBackingVocalsCheckBox.checked
     property alias cfg_popupBlurBackground: popupBlurBackgroundCheckBox.checked
     property alias cfg_popupRoundedCorners: popupRoundedCornersCheckBox.checked
+    property alias cfg_panelFontFamily: panelFontField.text
+    property alias cfg_panelFontScale: panelFontScaleSpinBox.value
 
     Kirigami.FormLayout {
+
+        Kirigami.Separator {
+            Kirigami.FormData.isSection: true
+            Kirigami.FormData.label: i18n("Preview")
+        }
+
+        Rectangle {
+            id: previewCard
+            Kirigami.FormData.label: i18n("Live preview:")
+            Layout.fillWidth: true
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 24
+            implicitHeight: previewCol.implicitHeight + Kirigami.Units.smallSpacing * 4
+            radius: Kirigami.Units.smallSpacing
+            color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.05)
+            border.width: 1
+            border.color: root.swatchBorderColor
+
+            property int demoWordIndex: 0
+            property real demoProgress: 0.0
+            readonly property var demoWords: ["Never", "gonna", "give", "you", "up"]
+            readonly property color effectiveAccent: {
+                const c = customHighlightColorField.text.trim();
+                if (/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(c)) {
+                    return c;
+                }
+                return Kirigami.Theme.highlightColor;
+            }
+            readonly property string effectiveAccentHex: {
+                const c = effectiveAccent;
+                const r = Math.round(c.r * 255).toString(16).padStart(2, '0');
+                const g = Math.round(c.g * 255).toString(16).padStart(2, '0');
+                const b = Math.round(c.b * 255).toString(16).padStart(2, '0');
+                return "#" + r + g + b;
+            }
+            readonly property string textHex: {
+                const c = Kirigami.Theme.textColor;
+                const r = Math.round(c.r * 255).toString(16).padStart(2, '0');
+                const g = Math.round(c.g * 255).toString(16).padStart(2, '0');
+                const b = Math.round(c.b * 255).toString(16).padStart(2, '0');
+                return "#" + r + g + b;
+            }
+            readonly property string dimHex: {
+                const c = Kirigami.Theme.disabledTextColor;
+                const r = Math.round(c.r * 255).toString(16).padStart(2, '0');
+                const g = Math.round(c.g * 255).toString(16).padStart(2, '0');
+                const b = Math.round(c.b * 255).toString(16).padStart(2, '0');
+                return "#" + r + g + b;
+            }
+
+            Timer {
+                interval: 80
+                repeat: true
+                running: root.visible
+                onTriggered: {
+                    previewCard.demoProgress += 0.12;
+                    if (previewCard.demoProgress >= 1.0) {
+                        previewCard.demoProgress = 0.0;
+                        previewCard.demoWordIndex = (previewCard.demoWordIndex + 1) % previewCard.demoWords.length;
+                    }
+                }
+            }
+
+            ColumnLayout {
+                id: previewCol
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.margins: Kirigami.Units.smallSpacing * 2
+                spacing: 2
+
+                Item {
+                    Layout.fillWidth: true
+                    implicitHeight: previewBaseLabel.implicitHeight
+
+                    QQC2.Label {
+                        id: previewBaseLabel
+                        visible: wordStyleBox.currentIndex !== 5
+                        anchors.fill: parent
+                        horizontalAlignment: textAlignmentBox.currentIndex === 1 ? Text.AlignLeft : Text.AlignHCenter
+                        textFormat: Text.StyledText
+                        text: {
+                            const style = wordStyleBox.currentIndex;
+                            const words = previewCard.demoWords;
+                            const idx = previewCard.demoWordIndex;
+                            if (style === 4) {
+                                const sung = words.slice(0, idx + 1).join(" ");
+                                const rest = words.slice(idx + 1).join(" ");
+                                return "<font color=\"" + previewCard.textHex + "\">" + sung + "</font>"
+                                    + (rest.length > 0 ? " <font color=\"" + previewCard.dimHex + "\">" + rest + "</font>" : "");
+                            }
+                            const out = [];
+                            for (let i = 0; i < words.length; ++i) {
+                                if (i === idx && style !== 3) {
+                                    if (style === 0) out.push("<u>" + words[i] + "</u>");
+                                    else if (style === 1) out.push("<b>" + words[i] + "</b>");
+                                    else if (style === 2) out.push("<font color=\"" + previewCard.effectiveAccentHex + "\">" + words[i] + "</font>");
+                                    else out.push(words[i]);
+                                } else {
+                                    out.push(words[i]);
+                                }
+                            }
+                            return out.join(" ");
+                        }
+                    }
+
+                    Item {
+                        visible: wordStyleBox.currentIndex === 5
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        x: textAlignmentBox.currentIndex === 1
+                            ? 0
+                            : Math.max(0, Math.round((parent.width - previewSmoothBase.implicitWidth) / 2))
+                        width: previewSmoothBase.implicitWidth
+
+                        QQC2.Label {
+                            id: previewSmoothBase
+                            x: 0
+                            y: 0
+                            height: parent.height
+                            verticalAlignment: Text.AlignVCenter
+                            text: previewCard.demoWords.join(" ")
+                            textFormat: Text.PlainText
+                            color: Kirigami.Theme.disabledTextColor
+                        }
+
+                        Item {
+                            x: 0
+                            y: 0
+                            height: parent.height
+                            width: Math.min(previewSmoothBase.implicitWidth,
+                                previewPrefixMetrics.advanceWidth + previewActiveMetrics.advanceWidth * previewCard.demoProgress)
+                            clip: true
+
+                            QQC2.Label {
+                                x: 0
+                                y: 0
+                                width: previewSmoothBase.implicitWidth
+                                height: parent.height
+                                verticalAlignment: Text.AlignVCenter
+                                text: previewCard.demoWords.join(" ")
+                                textFormat: Text.PlainText
+                                color: Kirigami.Theme.textColor
+                            }
+                        }
+                    }
+
+                    TextMetrics {
+                        id: previewSweepMetrics
+                        font: previewBaseLabel.font
+                        text: previewCard.demoWords.join(" ")
+                    }
+                    TextMetrics {
+                        id: previewPrefixMetrics
+                        font: previewBaseLabel.font
+                        text: previewCard.demoWordIndex > 0
+                            ? (previewCard.demoWords.slice(0, previewCard.demoWordIndex).join(" ") + " ")
+                            : ""
+                    }
+                    TextMetrics {
+                        id: previewActiveMetrics
+                        font: previewBaseLabel.font
+                        text: previewCard.demoWords[previewCard.demoWordIndex]
+                    }
+                }
+
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    visible: showBackingVocalsCheckBox.checked
+                    horizontalAlignment: textAlignmentBox.currentIndex === 1 ? Text.AlignLeft : Text.AlignHCenter
+                    font: Kirigami.Theme.smallFont
+                    color: Kirigami.Theme.disabledTextColor
+                    text: "(Never gonna give)"
+                }
+            }
+        }
 
         Kirigami.Separator {
             Kirigami.FormData.isSection: true
@@ -46,6 +223,39 @@ KCM.SimpleKCM {
 
             Kirigami.FormData.label: i18n("Alignment:")
             model: [i18n("Center"), i18n("Left")]
+        }
+
+        RowLayout {
+            Kirigami.FormData.label: i18n("Panel font:")
+            spacing: Kirigami.Units.smallSpacing
+
+            QQC2.TextField {
+                id: panelFontField
+                placeholderText: i18n("System default (e.g. Inter, Noto Sans)")
+                Layout.preferredWidth: Kirigami.Units.gridUnit * 15
+            }
+
+            QQC2.Button {
+                text: i18n("Reset")
+                icon.name: "edit-clear"
+                enabled: panelFontField.text.length > 0
+                onClicked: panelFontField.text = ""
+            }
+        }
+
+        QQC2.SpinBox {
+            id: panelFontScaleSpinBox
+            Kirigami.FormData.label: i18n("Font scale:")
+            from: 80
+            to: 160
+            stepSize: 5
+            textFromValue: function (value) {
+                return value + "%";
+            }
+            valueFromText: function (text) {
+                const parsed = parseInt(text);
+                return isNaN(parsed) ? 100 : parsed;
+            }
         }
 
         QQC2.SpinBox {
@@ -87,7 +297,14 @@ KCM.SimpleKCM {
             id: wordStyleBox
 
             Kirigami.FormData.label: i18n("Sung word:")
-            model: [i18n("Underlined"), i18n("Bold"), i18n("Highlight color"), i18n("None"), i18n("Sung words become white")]
+            model: [
+                i18n("Underlined"),
+                i18n("Bold"),
+                i18n("Highlight color"),
+                i18n("None"),
+                i18n("Sung words become white"),
+                i18n("Smooth karaoke fill")
+            ]
         }
 
         RowLayout {

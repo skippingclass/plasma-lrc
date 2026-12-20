@@ -628,6 +628,57 @@ int main()
                 check("boundary: line 2 starts at 10000 ms", lrcRes.lines[1].startMs == 10000);
             }
         }
+        // 7. KuGou KRC zero-duration standalone brackets + trailing comma after inline x-bg
+        {
+            const QString kugouLine = QStringLiteral(
+                "[29950,3580]<0,210,0>It's<210,0,0> <210,510,0>goin'<720,0,0> <720,270,0>up<990,0,0> "
+                "<990,0,0>(<990,140,0>It's<1130,0,0> <1130,190,0>goin'<1320,0,0> <1320,40,0>up<1360,0,0>)"
+                "<1360,0,0>,<1360,10,0> <1370,200,0>it's<1570,0,0> <1570,510,0>goin'<2080,0,0> <2080,210,0>up"
+                "<2290,0,0>,<2290,0,0> <2290,150,0>it's<2440,10,0> <2450,440,0>goin'<2890,10,0> <2900,330,0>down<3230,0,0> "
+                "<3230,0,0>(<3230,160,0>It's<3390,0,0> <3390,170,0>goin'<3560,0,0> <3560,20,0>up<3580,0,0>)\n");
+            Lyrics krcRes;
+            const bool parsed = KrcParser::parse(encodeKrc(kugouLine), &krcRes);
+            check("krc bg+comma: parsed", parsed && krcRes.lines.size() == 1);
+            if (parsed && krcRes.lines.size() == 1) {
+                const LyricLine &line = krcRes.lines.first();
+                int openCount = 0;
+                int closeCount = 0;
+                int commaAfterCloseIdx = -1;
+                for (int i = 0; i < line.words.size(); ++i) {
+                    const LyricWord &w = line.words.at(i);
+                    if (w.text == QLatin1String("(")) {
+                        ++openCount;
+                        check("krc bg+comma: zero-dur '(' keeps 0ms duration",
+                              w.endMs == w.startMs && w.isBackground,
+                              QStringLiteral("start=%1 end=%2").arg(w.startMs).arg(w.endMs));
+                    } else if (w.text == QLatin1String(")")) {
+                        ++closeCount;
+                        check("krc bg+comma: zero-dur ')' keeps 0ms duration",
+                              w.endMs == w.startMs && w.isBackground,
+                              QStringLiteral("start=%1 end=%2").arg(w.startMs).arg(w.endMs));
+                        if (i + 1 < line.words.size() && line.words.at(i + 1).text == QLatin1String(",")) {
+                            commaAfterCloseIdx = i + 1;
+                            const LyricWord &commaW = line.words.at(i + 1);
+                            check("krc bg+comma: ')' does not merge group with following main ','",
+                                  !commaW.isBackground && w.groupEnd == w.textEnd && commaW.groupStart == commaW.textStart,
+                                  QStringLiteral("close=[%1,%2] comma=[%3,%4]")
+                                      .arg(w.groupStart).arg(w.groupEnd)
+                                      .arg(commaW.groupStart).arg(commaW.groupEnd));
+                        }
+                    }
+                }
+                check("krc bg+comma: found 2 '(' and 2 ')' tokens", openCount == 2 && closeCount == 2);
+                check("krc bg+comma: found main ',' immediately after first ')'", commaAfterCloseIdx > 0);
+            }
+        }
+        // 8. Plain / Static lyrics parsing
+        {
+            const QString plainText = QStringLiteral("[ti:Plain Song]\nFirst unsynced line\n\nSecond unsynced line\n");
+            Lyrics staticRes;
+            check("plain: parseLrc returns false for untimed but populates Static lines",
+                  !LrcParser::parseLrc(plainText, &staticRes) && staticRes.isStatic() && staticRes.hasReadableText()
+                      && staticRes.lines.size() == 2 && staticRes.lines[0].text == QStringLiteral("First unsynced line"));
+        }
     }
 
     if (s_failed > 0) {

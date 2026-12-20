@@ -569,6 +569,74 @@ int main()
                   && lyrics.lines.first().words.first().endMs == 3000);
     }
 
+    {
+        Lyrics lyrics;
+        const QString ttml = QStringLiteral(
+            "<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:ttm=\"http://www.w3.org/ns/ttml#metadata\">"
+            "<body><p begin='10.000s' end='14.000s'>"
+            "<span begin='10.000s' end='10.500s'>up </span>"
+            "<span ttm:role='x-bg'>"
+            "<span begin='10.500s' end='10.500s'>(</span>"
+            "<span begin='10.500s' end='10.800s'>up</span>"
+            "<span begin='10.800s' end='10.800s'>)</span>"
+            "</span>"
+            "<span begin='10.800s' end='10.800s'>, </span>"
+            "<span begin='10.900s' end='11.400s'>down</span>"
+            "</p></body></tt>");
+        const bool ok = TtmlParser::parseTtml(ttml, &lyrics);
+        check("zero-dur & voice-boundary: parsed", ok && lyrics.lines.size() == 1);
+        if (ok && lyrics.lines.size() == 1) {
+            const LyricLine &line = lyrics.lines.first();
+            check("zero-dur & voice-boundary: 6 words", line.words.size() == 6, QString::number(line.words.size()));
+            if (line.words.size() == 6) {
+                const auto &openParen = line.words.at(1);
+                const auto &bgUp = line.words.at(2);
+                const auto &closeParen = line.words.at(3);
+                const auto &comma = line.words.at(4);
+                check("zero-dur: explicit 0ms '(' does not inflate to line end",
+                      openParen.text == QStringLiteral("(") && openParen.startMs == 10500 && openParen.endMs == 10500,
+                      QString::number(openParen.endMs));
+                check("zero-dur: explicit 0ms ')' does not inflate to line end",
+                      closeParen.text == QStringLiteral(")") && closeParen.startMs == 10800 && closeParen.endMs == 10800,
+                      QString::number(closeParen.endMs));
+                check("zero-dur: explicit 0ms ',' does not inflate to line end",
+                      comma.text == QStringLiteral(",") && comma.startMs == 10800 && comma.endMs == 10800,
+                      QString::number(comma.endMs));
+                check("voice-boundary: ')' and ',' do not share groupStart/groupEnd",
+                      closeParen.isBackground && !comma.isBackground
+                          && closeParen.groupEnd == closeParen.textEnd
+                          && comma.groupStart == comma.textStart
+                          && closeParen.groupEnd == comma.groupStart,
+                      QStringLiteral("close=[%1,%2] comma=[%3,%4]")
+                          .arg(closeParen.groupStart).arg(closeParen.groupEnd)
+                          .arg(comma.groupStart).arg(comma.groupEnd));
+                check("voice-boundary: bg 'up' and ')' remain grouped",
+                      bgUp.groupStart == openParen.textStart && bgUp.groupEnd == closeParen.textEnd);
+            }
+        }
+    }
+
+    {
+        Lyrics lyrics;
+        const QString ttml = QStringLiteral(
+            "<tt><body><p begin='1.000s' end='5.000s'>"
+            "<span begin='1.000s'>a</span> "
+            "<span begin='1.000s'>b</span> "
+            "<span begin='2.000s'>c</span>"
+            "</p></body></tt>");
+        const bool ok = TtmlParser::parseTtml(ttml, &lyrics);
+        check("missing-end same-start lookahead: parsed", ok && lyrics.lines.size() == 1 && lyrics.lines.first().words.size() == 3);
+        if (ok && lyrics.lines.size() == 1 && lyrics.lines.first().words.size() == 3) {
+            const auto &words = lyrics.lines.first().words;
+            check("missing-end same-start lookahead: 'a' infers next strictly later word (2000ms, not line end)",
+                  words.at(0).endMs == 2000, QString::number(words.at(0).endMs));
+            check("missing-end same-start lookahead: 'b' infers 2000ms",
+                  words.at(1).endMs == 2000, QString::number(words.at(1).endMs));
+            check("missing-end same-start lookahead: last word 'c' infers line end 5000ms",
+                  words.at(2).endMs == 5000, QString::number(words.at(2).endMs));
+        }
+    }
+
     if (s_failed == 0) {
         std::cout << "\nAll TTML parser tests passed successfully.\n";
         return 0;

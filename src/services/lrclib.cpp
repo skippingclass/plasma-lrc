@@ -223,6 +223,40 @@ bool LrclibClient::parseCandidate(const QJsonObject &cand, Lyrics *lyrics, qint6
     return false;
 }
 
+bool LrclibClient::parseStaticCandidate(const QJsonObject &cand, Lyrics *lyrics, qint64 trackDurationMs, const QString &expectedTitle, const QString &expectedArtist, bool *outLimitExceeded)
+{
+    if (outLimitExceeded) {
+        *outLimitExceeded = false;
+    }
+    if (!lyrics) {
+        return false;
+    }
+    if (!expectedTitle.trimmed().isEmpty() || !expectedArtist.trimmed().isEmpty()) {
+        if (!validateCandidateIdentity(cand, expectedTitle, expectedArtist)) {
+            return false;
+        }
+    }
+    const double candDurationSec = cand.value(QStringLiteral("duration")).toDouble(-1.0);
+    if (trackDurationMs > 0 && candDurationSec > 0) {
+        if (!isDurationCompatible(candDurationSec, trackDurationMs)) {
+            return false;
+        }
+    }
+    const QString plain = cand.value(QStringLiteral("plainLyrics")).toString();
+    if (plain.trimmed().isEmpty()) {
+        return false;
+    }
+    if (LrcParser::parsePlainText(plain, lyrics, outLimitExceeded) && lyrics->isStatic()) {
+        lyrics->attributionData.provider = QStringLiteral("lrclib");
+        lyrics->attributionData.providerUrl = QStringLiteral("https://lrclib.net");
+        lyrics->attributionData.contributors.clear();
+        lyrics->attribution = QStringLiteral("lrclib");
+        lyrics->attributionUrl = QStringLiteral("https://lrclib.net");
+        return true;
+    }
+    return false;
+}
+
 void LrclibClient::cleanupAttemptState()
 {
     if (m_activeReply) {
@@ -238,6 +272,8 @@ void LrclibClient::cleanupAttemptState()
     m_expectedArtist.clear();
     m_bestCandidate = QJsonObject();
     m_bestScore = -1;
+    m_bestStaticCandidate = QJsonObject();
+    m_bestStaticScore = -1;
     m_responseFailure = MissingReason::NotFound;
 }
 
@@ -597,6 +633,14 @@ void LrclibClient::handleReply(QNetworkReply *reply, const SearchAttempt &attemp
             finishWithMissing(/*writeNegativeCache=*/false, MissingReason::SizeLimitExceeded);
             return;
         }
+        Lyrics staticLyrics;
+        if (parseStaticCandidate(cand, &staticLyrics, m_currentDurationMs, m_expectedTitle, m_expectedArtist)) {
+            const int score = scoreSearchMatch(cand, m_currentDurationMs, m_expectedTitle, m_expectedArtist);
+            if (score > m_bestStaticScore) {
+                m_bestStaticScore = score;
+                m_bestStaticCandidate = cand;
+            }
+        }
         startNextAttempt();
         return;
     }
@@ -613,6 +657,15 @@ void LrclibClient::handleReply(QNetworkReply *reply, const SearchAttempt &attemp
             if (limitExceeded) {
                 m_responseFailure = MissingReason::SizeLimitExceeded;
                 m_lastRejectionReason = QStringLiteral("Response size limit exceeded");
+            } else {
+                Lyrics staticLyrics;
+                if (parseStaticCandidate(cand, &staticLyrics, m_currentDurationMs, m_expectedTitle, m_expectedArtist)) {
+                    const int score = scoreSearchMatch(cand, m_currentDurationMs, m_expectedTitle, m_expectedArtist);
+                    if (score > m_bestStaticScore) {
+                        m_bestStaticScore = score;
+                        m_bestStaticCandidate = cand;
+                    }
+                }
             }
             continue;
         }
@@ -675,14 +728,23 @@ void LrclibClient::finishWithCandidate(const QJsonObject &cand)
 void LrclibClient::finishWithMissing(bool writeNegativeCache, MissingReason reason)
 {
     const QString key = m_currentKey;
-
-    if (m_lastRejectionReason.isEmpty()) {
-        m_lastRejectionReason = (reason == MissingReason::SizeLimitExceeded)
-            ? QStringLiteral("Response size limit exceeded (max 8 MiB)")
-            : QStringLiteral("Track not found in database");
+    Lyrics staticLyrics;
+    bool hasStatic = false;
+    if (!m_bestStaticCandidate.isEmpty() && reason != MissingReason::SizeLimitExceeded) {
+        hasStatic = parseStaticCandidate(m_bestStaticCandidate, &staticLyrics, m_currentDurationMs, m_expectedTitle, m_expectedArtist);
     }
 
-    if (writeNegativeCache && !key.isEmpty()) {
+    if (m_lastRejectionReason.isEmpty()) {
+        if (reason == MissingReason::SizeLimitExceeded) {
+            m_lastRejectionReason = QStringLiteral("Response size limit exceeded (max 8 MiB)");
+        } else if (hasStatic) {
+            m_lastRejectionReason = QStringLiteral("Unsynced lyrics only");
+        } else {
+            m_lastRejectionReason = QStringLiteral("Track not found in database");
+        }
+    }
+
+    if (writeNegativeCache && !key.isEmpty() && !hasStatic) {
         QDir().mkpath(cacheDirectory());
         QFile file(cacheDirectory() + QLatin1Char('/') + key + QStringLiteral(".json"));
         if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -692,7 +754,12 @@ void LrclibClient::finishWithMissing(bool writeNegativeCache, MissingReason reas
 
     cleanupAttemptState();
     m_currentKey.clear();
-    Q_EMIT missing(key, reason);
+    if (hasStatic) {
+        Q_EMIT staticLoaded(key, staticLyrics);
+        Q_EMIT missing(key, MissingReason::Unsynced);
+    } else {
+        Q_EMIT missing(key, reason);
+    }
 }
 
 void LrclibClient::searchCandidates(const TrackMetadata &meta, quint64 searchId)
@@ -808,7 +875,8 @@ void LrclibClient::fetchCandidate(const QString &candidateId, quint64 fetchId)
 
         Lyrics lyrics;
         bool limitExceeded = false;
-        if (parseCandidate(doc.object(), &lyrics, 0, QString(), QString(), &limitExceeded)) {
+        if (parseCandidate(doc.object(), &lyrics, 0, QString(), QString(), &limitExceeded)
+            || (!limitExceeded && parseStaticCandidate(doc.object(), &lyrics, 0, QString(), QString(), &limitExceeded))) {
             Q_EMIT candidateLyricsLoaded(fetchId, lyrics);
         } else {
             Q_EMIT candidateLyricsFailed(fetchId, limitExceeded ? MissingReason::SizeLimitExceeded : MissingReason::NotFound);

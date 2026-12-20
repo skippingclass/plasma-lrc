@@ -31,6 +31,7 @@ bool LocalProvider::canHandle(const TrackMetadata &meta) const
 void LocalProvider::requestLyrics(const TrackMetadata &meta, quint64 generation)
 {
     MissingReason failure = MissingReason::NotFound;
+    Lyrics bestStatic;
     for (const QString &path : localFilePaths(meta)) {
         MissingReason reason;
         Lyrics lyrics;
@@ -38,9 +39,19 @@ void LocalProvider::requestLyrics(const TrackMetadata &meta, quint64 generation)
             Q_EMIT lyricsLoaded(generation, lyrics, id());
             return;
         }
+        if (!bestStatic.isStatic() && reason == MissingReason::Unsynced && lyrics.isStatic()) {
+            const QFileInfo info(path);
+            lyrics.attribution = QStringLiteral("Local File (%1)").arg(info.fileName());
+            lyrics.attributionUrl.clear();
+            lyrics.attributionData = {QStringLiteral("Local File"), {}, {}};
+            bestStatic = lyrics;
+        }
         if (failure == MissingReason::NotFound || reason == MissingReason::SizeLimitExceeded) {
             failure = reason;
         }
+    }
+    if (bestStatic.isStatic()) {
+        Q_EMIT staticLyricsAvailable(generation, bestStatic, id());
     }
     Q_EMIT lyricsFailed(generation, failure, id());
 }
@@ -117,9 +128,10 @@ QStringList LocalProvider::localFilePaths(const TrackMetadata &meta) const
             const QFileInfo audioInfo(localAudioPath);
             const QString baseWithoutExt = audioInfo.path() + QLatin1Char('/') + audioInfo.completeBaseName();
 
-            // Check .ttml and .lrc beside audio
+            // Check .ttml, .lrc, and .txt beside audio
             paths.append(baseWithoutExt + QStringLiteral(".ttml"));
             paths.append(baseWithoutExt + QStringLiteral(".lrc"));
+            paths.append(baseWithoutExt + QStringLiteral(".txt"));
         }
     }
 
@@ -142,12 +154,15 @@ QStringList LocalProvider::localFilePaths(const TrackMetadata &meta) const
     if (!cleanArtist.isEmpty() && !cleanTitle.isEmpty()) {
         candidates.append(QStringLiteral("%1 - %2.ttml").arg(cleanArtist, cleanTitle));
         candidates.append(QStringLiteral("%1 - %2.lrc").arg(cleanArtist, cleanTitle));
+        candidates.append(QStringLiteral("%1 - %2.txt").arg(cleanArtist, cleanTitle));
         candidates.append(QStringLiteral("%1-%2.ttml").arg(cleanArtist, cleanTitle));
         candidates.append(QStringLiteral("%1-%2.lrc").arg(cleanArtist, cleanTitle));
+        candidates.append(QStringLiteral("%1-%2.txt").arg(cleanArtist, cleanTitle));
     }
     if (!cleanTitle.isEmpty()) {
         candidates.append(QStringLiteral("%1.ttml").arg(cleanTitle));
         candidates.append(QStringLiteral("%1.lrc").arg(cleanTitle));
+        candidates.append(QStringLiteral("%1.txt").arg(cleanTitle));
     }
 
     for (const QString &dirPath : searchDirs) {

@@ -38,6 +38,7 @@ KCM.SimpleKCM {
     property alias cfg_pauseHideDelay: pauseHideDelayField.value
     property alias cfg_clickAction: clickActionBox.currentIndex
     property alias cfg_middleClickAction: middleClickActionBox.currentIndex
+    property alias cfg_wheelAction: wheelActionBox.currentIndex
 
     Kirigami.FormLayout {
 
@@ -178,6 +179,18 @@ KCM.SimpleKCM {
 
             Kirigami.FormData.label: i18n("Middle click:")
             model: [i18n("None"), i18n("Play / Pause"), i18n("Next track")]
+        }
+
+        QQC2.ComboBox {
+            id: wheelActionBox
+
+            Kirigami.FormData.label: i18n("Mouse wheel:")
+            model: [
+                i18n("None"),
+                i18n("Adjust player volume"),
+                i18n("Previous / Next track"),
+                i18n("Adjust song offset (±50 ms)")
+            ]
         }
 
         Kirigami.Separator {

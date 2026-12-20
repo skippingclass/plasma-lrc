@@ -70,9 +70,7 @@ public:
     Q_PROPERTY(int wordStart READ wordStart NOTIFY wordChanged)
     Q_PROPERTY(int wordEnd READ wordEnd NOTIFY wordChanged)
     Q_PROPERTY(int sungEnd READ sungEnd NOTIFY wordChanged)
-    // Progress inside the word being sung. No QML draws it, so it must not drag a
-    // signal behind it: a binding reads it when it wants it.
-    Q_PROPERTY(double wordProgress READ wordProgress)
+    Q_PROPERTY(double wordProgress READ wordProgress NOTIFY wordProgressChanged)
     Q_PROPERTY(bool wordSynced READ isWordSynced NOTIFY lyricsChanged)
     Q_PROPERTY(bool showBackingVocals READ showBackingVocals NOTIFY settingsChanged)
     Q_PROPERTY(QString backingText READ backingText NOTIFY backingChanged)
@@ -81,6 +79,8 @@ public:
     Q_PROPERTY(int backingSungEnd READ backingSungEnd NOTIFY backingChanged)
     Q_PROPERTY(int lineIndex READ lineIndex NOTIFY lineIndexChanged)
     Q_PROPERTY(bool hasLyrics READ hasLyrics NOTIFY lyricsChanged)
+    Q_PROPERTY(bool isStaticLyrics READ isStaticLyrics NOTIFY lyricsChanged)
+    Q_PROPERTY(bool hasReadableLyrics READ hasReadableLyrics NOTIFY lyricsChanged)
     Q_PROPERTY(bool isIntro READ isIntro NOTIFY lineIndexChanged)
     Q_PROPERTY(bool isBreak READ isBreak NOTIFY lineIndexChanged)
 
@@ -110,6 +110,7 @@ public:
     // Player information coming from MPRIS
     Q_PROPERTY(QString player READ player NOTIFY playerChanged)
     Q_PROPERTY(bool hasPlayer READ hasPlayer NOTIFY playerChanged)
+    Q_PROPERTY(QVariantList availablePlayers READ availablePlayers NOTIFY availablePlayersChanged)
     Q_PROPERTY(QString trackInfo READ trackInfo NOTIFY trackInfoChanged)
     Q_PROPERTY(QString trackTitle READ trackTitle NOTIFY trackInfoChanged)
     Q_PROPERTY(QString trackArtist READ trackArtist NOTIFY trackInfoChanged)
@@ -148,6 +149,11 @@ public:
     Q_PROPERTY(int clickAction READ clickAction NOTIFY settingsChanged)
     /// Middle click action on the panel: 0 for none, 1 for play/pause, 2 for next.
     Q_PROPERTY(int middleClickAction READ middleClickAction NOTIFY settingsChanged)
+    /// Mouse wheel action on the panel: 0 none, 1 volume, 2 prev/next, 3 offset ±50ms.
+    Q_PROPERTY(int wheelAction READ wheelAction NOTIFY settingsChanged)
+    /// Custom font family and scale percentage for panel lyrics.
+    Q_PROPERTY(QString panelFontFamily READ panelFontFamily NOTIFY settingsChanged)
+    Q_PROPERTY(int panelFontScale READ panelFontScale NOTIFY settingsChanged)
     /// Text alignment in panel: 0 for center, 1 for left.
     Q_PROPERTY(int textAlignment READ textAlignment NOTIFY settingsChanged)
     /// Custom color for sung word highlight, empty for system accent.
@@ -305,6 +311,14 @@ public:
     bool hasLyrics() const
     {
         return !isSpicyExpired() && m_lyrics.isUsable();
+    }
+    bool isStaticLyrics() const
+    {
+        return !isSpicyExpired() && m_lyrics.isStatic();
+    }
+    bool hasReadableLyrics() const
+    {
+        return !isSpicyExpired() && m_lyrics.hasReadableText();
     }
     bool isIntro() const
     {
@@ -472,6 +486,13 @@ public:
     {
         return m_middleClickAction;
     }
+    int wheelAction() const
+    {
+        return m_wheelAction;
+    }
+    QString panelFontFamily() const { return m_panelFontFamily; }
+    int panelFontScale() const { return m_panelFontScale; }
+    QVariantList availablePlayers() const;
     int textAlignment() const
     {
         return m_textAlignment;
@@ -515,6 +536,10 @@ public:
     Q_INVOKABLE void toggleShuffle();
     Q_INVOKABLE void cycleLoopStatus();
     Q_INVOKABLE void raisePlayer();
+    Q_INVOKABLE void adjustVolume(double delta);
+    Q_INVOKABLE void selectPlayer(const QString &playerName);
+    Q_INVOKABLE int nudgeSongOffset(int deltaMs);
+    Q_INVOKABLE QString exportLyricsToFile(const QUrl &fileUrl, int offsetMs = 0) const;
     Q_INVOKABLE void copyCurrentLine();
     Q_INVOKABLE void toggleBlacklistCurrentTrack();
     Q_INVOKABLE QStringList blacklistedTrackList() const;
@@ -555,11 +580,13 @@ Q_SIGNALS:
     void activeChanged();
     void availableChanged();
     void wordChanged();
+    void wordProgressChanged();
     void backingChanged();
     void lineIndexChanged();
     void lyricsChanged();
     void manualCandidateSelectedChanged();
     void playerChanged();
+    void availablePlayersChanged();
     void trackInfoChanged();
     void playingChanged();
     void playbackPositionChanged();
@@ -584,6 +611,7 @@ private Q_SLOTS:
     void onPlayerListFetched();
     void onServiceOwnerChanged(const QString &name, const QString &oldOwner, const QString &newOwner);
     void onPipelineResolved(quint64 generation, const Lyrics &lyrics, const QString &providerId);
+    void onPipelineStaticResolved(quint64 generation, const Lyrics &lyrics, const QString &providerId);
     void onPipelineAllFailed(quint64 generation, MissingReason lastReason);
     void onPipelineLookupFinished(quint64 generation);
     void onSpicyLoaded(const QString &trackId, const Lyrics &lyrics);
@@ -768,6 +796,9 @@ private:
     bool m_fadeTransition;
     int m_clickAction;
     int m_middleClickAction;
+    int m_wheelAction = 0;
+    QString m_panelFontFamily;
+    int m_panelFontScale = 100;
     int m_textAlignment;
     QString m_customHighlightColor;
     QString m_blacklistedTracks;
@@ -793,6 +824,8 @@ private:
     QElapsedTimer m_userPausePendingTimer;
     QString m_userPausedPlayer;
     QSet<QString> m_playingAtUserPause;
+    QString m_manualSelectedPlayer;
+    quint64 m_staticFallbackGen = 0;
     /// Pending GetAll calls of probeCandidates().
     QList<QDBusPendingCallWatcher *> m_probeWatchers;
     QElapsedTimer m_candidatesTimer;

@@ -44,7 +44,7 @@ PlasmaComponents3.Label {
 
     function formatActiveWord(word) {
         const escaped = escapeHtml(word);
-        if (root.wordStyle === 3) {
+        if (root.wordStyle === 3 || root.wordStyle === 4 || root.wordStyle === 5) {
             return escaped;
         }
         if (root.wordStyle === 1) {

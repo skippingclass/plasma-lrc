@@ -1052,6 +1052,50 @@ int main(int argc, char *argv[])
               deadline.bestProviderId() == upgrade->id() && !deadline.isLookupActive());
     }
 
+    // Test 20: Static lyrics fallback does not preempt synced providers, and resolves if all synced fail
+    {
+        HttpTestServer server;
+        const QByteArray plainOnlyResp = R"({
+            "id": 999,
+            "trackName": "StaticOnlySong",
+            "artistName": "StaticArtist",
+            "duration": 180,
+            "syncedLyrics": "",
+            "plainLyrics": "Line one plain\nLine two plain"
+        })";
+        server.responses.append({200, plainOnlyResp, 10, {}});
+        server.responses.append({200, "[]", 10, {}});
+        server.responses.append({200, "[]", 10, {}});
+
+        LyricsPipelineManager pipeline;
+        auto *lrclibProv = new LrclibProvider(&pipeline, server.apiBase());
+        pipeline.registerProvider(lrclibProv);
+        pipeline.setProviderOrder({QStringLiteral("lrclib")});
+
+        bool syncedResolved = false;
+        bool staticResolved = false;
+        Lyrics staticLyrics;
+        QObject::connect(&pipeline, &LyricsPipelineManager::lyricsResolved,
+                         [&](quint64, const Lyrics &, const QString &) { syncedResolved = true; });
+        QObject::connect(&pipeline, &LyricsPipelineManager::staticLyricsResolved,
+                         [&](quint64, const Lyrics &l, const QString &) {
+            staticResolved = true;
+            staticLyrics = l;
+        });
+
+        TrackMetadata meta;
+        meta.title = QStringLiteral("StaticOnlySong");
+        meta.artist = QStringLiteral("StaticArtist");
+        meta.durationMs = 180000;
+        pipeline.requestLyrics(meta, 800);
+
+        check("static-fallback: lookup completes", waitFor([&] { return !pipeline.isLookupActive(); }, 3000));
+        check("static-fallback: syncedResolved is false", !syncedResolved);
+        check("static-fallback: staticLyricsResolved emitted with 2 plain lines",
+              staticResolved && staticLyrics.isStatic() && staticLyrics.lines.size() == 2
+                  && staticLyrics.lines[0].text == QStringLiteral("Line one plain"));
+    }
+
     if (s_failed == 0) {
         std::cout << "\nAll pipeline tests passed successfully.\n";
         return 0;

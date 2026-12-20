@@ -11,6 +11,7 @@ LrclibProvider::LrclibProvider(QObject *parent, const QUrl &apiBase)
     , m_client(new LrclibClient(this, apiBase))
 {
     connect(m_client, &LrclibClient::loaded, this, &LrclibProvider::onLoaded);
+    connect(m_client, &LrclibClient::staticLoaded, this, &LrclibProvider::onStaticLoaded);
     connect(m_client, &LrclibClient::missing, this, &LrclibProvider::onMissing);
     connect(m_client, &LrclibClient::candidateSearchFailed, this, [this](quint64 sid, MissingReason reason, int retryAfter) {
         Q_EMIT candidateSearchFailed(sid, reason, id(), retryAfter);
@@ -68,6 +69,14 @@ void LrclibProvider::onLoaded(const QString &requestKey, const Lyrics &lyrics)
     const quint64 gen = m_currentGeneration;
     m_pendingKey.clear();
     Q_EMIT lyricsLoaded(gen, lyrics, id());
+}
+
+void LrclibProvider::onStaticLoaded(const QString &requestKey, const Lyrics &lyrics)
+{
+    if (requestKey != m_pendingKey) {
+        return;
+    }
+    Q_EMIT staticLyricsAvailable(m_currentGeneration, lyrics, id());
 }
 
 void LrclibProvider::onMissing(const QString &requestKey, MissingReason reason)

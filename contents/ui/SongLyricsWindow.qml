@@ -5,6 +5,7 @@ import QtQuick
 import QtQuick.Window
 import QtQuick.Layouts
 import QtQuick.Controls as Controls
+import QtQuick.Dialogs
 import org.kde.kirigami as Kirigami
 
 Window {
@@ -25,8 +26,11 @@ Window {
     property string attributionUrl: ""
     property string attributionHtml: ""
     property bool apiLyrics: false
+    property bool isStaticLyrics: false
     property double validUntilMs: 0
     property bool isExpired: false
+    property string exportStatusText: ""
+    property bool exportStatusError: false
 
     readonly property real maxTimerInterval: 2147483647
     readonly property string expirationPlaceholder: i18n("Lyrics expired. Please reopen for fresh lyrics.")
@@ -124,7 +128,10 @@ Window {
     function openCurrentSnapshot() {
         const applet = root.plasmoidApplet;
         root.isExpired = false;
+        root.exportStatusText = "";
+        root.exportStatusError = false;
         root.apiLyrics = applet.fromSpicyLyrics;
+        root.isStaticLyrics = applet.isStaticLyrics !== undefined ? applet.isStaticLyrics : false;
         root.validUntilMs = applet.lyricsValidUntilMs;
         root.songKey = applet.songKey;
         root.trackInfo = applet.trackInfo;
@@ -203,7 +210,7 @@ Window {
 
         RowLayout {
             Layout.fillWidth: true
-            visible: root.songKey.length > 0 && root.plasmoidApplet !== null
+            visible: !root.isStaticLyrics && root.songKey.length > 0 && root.plasmoidApplet !== null
                 && root.songKey === root.plasmoidApplet.songKey
 
             Controls.Label { text: i18n("Song offset (ms)") }
@@ -250,10 +257,48 @@ Window {
                     lyricsText.select(start, end);
                 }
             }
+            Controls.Button {
+                id: exportButton
+                objectName: "exportButton"
+                text: root.isStaticLyrics ? i18n("Export .txt…") : i18n("Export .lrc…")
+                icon.name: "document-save-as"
+                visible: !root.apiLyrics
+                enabled: visible && lyricsText.length > 0 && root.plasmoidApplet !== null
+                onClicked: exportDialog.open()
+            }
+            Controls.Label {
+                visible: root.exportStatusText.length > 0
+                text: root.exportStatusText
+                color: root.exportStatusError ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.positiveTextColor
+                font: Kirigami.Theme.smallFont
+            }
             Item { Layout.fillWidth: true }
             Controls.Button {
                 text: i18n("Close")
                 onClicked: root.close()
+            }
+        }
+    }
+
+    FileDialog {
+        id: exportDialog
+        title: root.isStaticLyrics ? i18n("Export Lyrics (.txt)") : i18n("Export Synchronized Lyrics (.lrc)")
+        fileMode: FileDialog.SaveFile
+        defaultSuffix: root.isStaticLyrics ? "txt" : "lrc"
+        nameFilters: root.isStaticLyrics
+            ? [i18n("Text files (*.txt)"), i18n("All files (*)")]
+            : [i18n("LRC lyrics (*.lrc)"), i18n("All files (*)")]
+        onAccepted: {
+            if (!root.plasmoidApplet || !root.plasmoidApplet.exportLyricsToFile) {
+                return;
+            }
+            const err = root.plasmoidApplet.exportLyricsToFile(selectedFile, root.isStaticLyrics ? 0 : songOffset.value);
+            if (err && err.length > 0) {
+                root.exportStatusText = err;
+                root.exportStatusError = true;
+            } else {
+                root.exportStatusText = i18n("Exported");
+                root.exportStatusError = false;
             }
         }
     }

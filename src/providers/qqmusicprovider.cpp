@@ -344,6 +344,12 @@ void QqMusicProvider::handleLrcReply(const QByteArray &data)
     if (!LrcParser::parseLrc(lyric, &lyrics, m_meta.durationMs, &limitExceeded) || !lyrics.isUsable()) {
         const quint64 gen = m_currentGeneration;
         cancel();
+        if (!limitExceeded && lyrics.isStatic()) {
+            lyrics.attribution = QStringLiteral("QQ Music (QQ音乐)");
+            lyrics.attributionData.provider = QStringLiteral("QQ Music");
+            lyrics.attributionData.providerUrl = QStringLiteral("https://y.qq.com");
+            Q_EMIT staticLyricsAvailable(gen, lyrics, id());
+        }
         const MissingReason reason = limitExceeded ? MissingReason::SizeLimitExceeded : MissingReason::Unsynced;
         Q_EMIT lyricsFailed(gen, reason, id());
         return;
@@ -608,7 +614,7 @@ void QqMusicProvider::fetchCandidateLyrics(const QString &candidateId, quint64 f
                 return;
             }
 
-            if (ok && lyrics.isUsable()) {
+            if ((ok && lyrics.isUsable()) || lyrics.isStatic()) {
                 lyrics.attribution = QStringLiteral("QQ Music (QQ音乐)");
                 lyrics.attributionData.provider = QStringLiteral("QQ Music");
                 lyrics.attributionData.providerUrl = QStringLiteral("https://y.qq.com");

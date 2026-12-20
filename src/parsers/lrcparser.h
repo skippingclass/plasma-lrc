@@ -22,4 +22,12 @@ namespace LrcParser
  * @return True if at least one usable line was parsed.
  */
 bool parseLrc(const QString &lrcText, Lyrics *lyrics, qint64 trackDurationMs = 0, bool *outLimitExceeded = nullptr);
+
+/**
+ * Parses plain/unsynchronized lyrics text into a Lyrics object with LyricsType::Static.
+ * Strips LRC metadata tags and optional zero timestamps, respecting LyricsLimits.
+ *
+ * @return True if at least one readable lyric line was parsed.
+ */
+bool parsePlainText(const QString &plainText, Lyrics *lyrics, bool *outLimitExceeded = nullptr);
 }

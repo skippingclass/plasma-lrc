@@ -315,6 +315,7 @@ LrcApplet::LrcApplet(QObject *parent, const KPluginMetaData &data, const QVarian
     m_pipeline->registerProvider(m_customProvider);
 
     connect(m_pipeline, &LyricsPipelineManager::lyricsResolved, this, &LrcApplet::onPipelineResolved);
+    connect(m_pipeline, &LyricsPipelineManager::staticLyricsResolved, this, &LrcApplet::onPipelineStaticResolved);
     connect(m_pipeline, &LyricsPipelineManager::allFailed, this, &LrcApplet::onPipelineAllFailed);
     connect(m_pipeline, &LyricsPipelineManager::lookupFinished, this, &LrcApplet::onPipelineLookupFinished);
 
@@ -533,13 +534,14 @@ void LrcApplet::readSettings()
     const QString attributionLayout = (attributionLayoutRaw.compare(QLatin1String("Below"), Qt::CaseInsensitive) == 0 || attributionLayoutRaw == QLatin1String("1"))
         ? QStringLiteral("Below")
         : QStringLiteral("Right");
-    const int wordStyle = qBound(0, intSetting(QStringLiteral("wordStyle"), 1), 4);
+    const int wordStyle = qBound(0, intSetting(QStringLiteral("wordStyle"), 1), 5);
     const int lyricOffset = qBound(-2000, intSetting(QStringLiteral("lyricOffset"), 0), 2000);
     const bool pauseWhenIdle = boolSetting(QStringLiteral("pauseWhenIdle"), false);
     const int pauseHideDelay = qBound(0, intSetting(QStringLiteral("pauseHideDelay"), 3), 60);
     const bool fadeTransition = boolSetting(QStringLiteral("fadeTransition"), true);
     const int clickAction = qBound(0, intSetting(QStringLiteral("clickAction"), 0), 1);
     const int middleClickAction = qBound(0, intSetting(QStringLiteral("middleClickAction"), 1), 2);
+    const int wheelAction = qBound(0, intSetting(QStringLiteral("wheelAction"), 0), 3);
     const int textAlignment = qBound(0, intSetting(QStringLiteral("textAlignment"), 0), 1);
     const QString customHighlightColor = setting(QStringLiteral("customHighlightColor")).trimmed();
     const QString blacklistedTracks = setting(QStringLiteral("blacklistedTracks")).trimmed();
@@ -549,6 +551,8 @@ void LrcApplet::readSettings()
     const bool showNoteDuringPauses = boolSetting(QStringLiteral("showNoteDuringPauses"), false);
     const bool popupBlurBackground = boolSetting(QStringLiteral("popupBlurBackground"), true);
     const bool popupRoundedCorners = boolSetting(QStringLiteral("popupRoundedCorners"), true);
+    const QString panelFontFamily = setting(QStringLiteral("panelFontFamily")).trimmed();
+    const int panelFontScale = qBound(80, intSetting(QStringLiteral("panelFontScale"), 100), 160);
 
     const bool changed = player != m_configuredPlayer //
         || preferredPlayer != m_preferredPlayer //
@@ -566,6 +570,7 @@ void LrcApplet::readSettings()
         || fadeTransition != m_fadeTransition //
         || clickAction != m_clickAction //
         || middleClickAction != m_middleClickAction //
+        || wheelAction != m_wheelAction //
         || textAlignment != m_textAlignment //
         || customHighlightColor != m_customHighlightColor //
         || blacklistedTracks != m_blacklistedTracks //
@@ -574,7 +579,9 @@ void LrcApplet::readSettings()
         || showBackingVocals != m_showBackingVocals //
         || showNoteDuringPauses != m_showNoteDuringPauses //
         || popupBlurBackground != m_popupBlurBackground //
-        || popupRoundedCorners != m_popupRoundedCorners;
+        || popupRoundedCorners != m_popupRoundedCorners //
+        || panelFontFamily != m_panelFontFamily //
+        || panelFontScale != m_panelFontScale;
 
     const bool blacklistChanged = (blacklistedTracks != m_blacklistedTracks);
     const bool wasTrackBlacklisted = isCurrentTrackBlacklisted();
@@ -596,12 +603,15 @@ void LrcApplet::readSettings()
     m_fadeTransition = fadeTransition;
     m_clickAction = clickAction;
     m_middleClickAction = middleClickAction;
+    m_wheelAction = wheelAction;
     m_textAlignment = textAlignment;
     m_customHighlightColor = customHighlightColor;
     m_blacklistedTracks = blacklistedTracks;
     m_showNoteDuringPauses = showNoteDuringPauses;
     m_popupBlurBackground = popupBlurBackground;
     m_popupRoundedCorners = popupRoundedCorners;
+    m_panelFontFamily = panelFontFamily;
+    m_panelFontScale = panelFontScale;
 
     if (!m_watchedService.isEmpty() && !player.isEmpty() && !playerNameMatches(player, m_player)) {
         detachPlayer();
@@ -773,7 +783,7 @@ int LrcApplet::lyricOffset() const
 
 QString LrcApplet::fullLyrics() const
 {
-    if (!hasLyrics()) {
+    if (!hasReadableLyrics()) {
         return {};
     }
     QStringList lines;
@@ -782,6 +792,73 @@ QString LrcApplet::fullLyrics() const
         lines.append(line.text);
     }
     return lines.join(QLatin1Char('\n')).trimmed();
+}
+
+QVariantList LrcApplet::availablePlayers() const
+{
+    QVariantList list;
+    const QStringList candidates = m_candidates.isEmpty() ? m_busPlayers : m_candidates;
+    for (const QString &name : candidates) {
+        QVariantMap item;
+        item.insert(QStringLiteral("name"), name);
+        // Friendlier display label (strip Chromium/Firefox instance suffix)
+        const qsizetype instIdx = name.indexOf(QLatin1String(".instance"));
+        QString label = instIdx > 0 ? name.left(instIdx) : name;
+        if (!label.isEmpty()) {
+            label[0] = label[0].toUpper();
+        }
+        item.insert(QStringLiteral("displayName"), label);
+        const bool isCurrent = (name == m_player);
+        item.insert(QStringLiteral("active"), isCurrent);
+        item.insert(QStringLiteral("playing"), isCurrent ? (m_playingKnown && m_playing) : m_playerPlaying.value(name, false));
+        list.append(item);
+    }
+    return list;
+}
+
+void LrcApplet::selectPlayer(const QString &playerName)
+{
+    const QString target = playerName.trimmed();
+    if (target.isEmpty() || target == m_player) {
+        return;
+    }
+    m_manualSelectedPlayer = target;
+    clearUserPausePin();
+    detachPlayer();
+    setPlayer(target);
+    m_watchedService = s_mprisPrefix + target;
+    watchPlayer();
+    requestPlayerProperties();
+    Q_EMIT availablePlayersChanged();
+}
+
+void LrcApplet::adjustVolume(double delta)
+{
+    if (m_watchedService.isEmpty() || !m_canControl || qFuzzyIsNull(delta)) {
+        return;
+    }
+    const QString service = m_watchedService;
+    QDBusMessage getMsg = QDBusMessage::createMethodCall(
+        service, s_playerPath, s_propertiesInterface, QStringLiteral("Get"));
+    getMsg << s_playerInterface << QStringLiteral("Volume");
+    auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(getMsg), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [watcher, service, delta] {
+        watcher->deleteLater();
+        const QDBusPendingReply<QDBusVariant> reply = *watcher;
+        if (!reply.isValid()) {
+            return;
+        }
+        bool ok = false;
+        const double current = reply.value().variant().toDouble(&ok);
+        if (!ok) {
+            return;
+        }
+        const double next = qBound(0.0, current + delta, 1.0);
+        QDBusMessage setMsg = QDBusMessage::createMethodCall(
+            service, s_playerPath, s_propertiesInterface, QStringLiteral("Set"));
+        setMsg << s_playerInterface << QStringLiteral("Volume") << QVariant::fromValue(QDBusVariant(next));
+        QDBusConnection::sessionBus().send(setMsg);
+    });
 }
 
 void LrcApplet::copyCurrentLine()
@@ -1200,6 +1277,7 @@ void LrcApplet::setTrackInfo(const QString &trackInfo)
 void LrcApplet::clearLyrics()
 {
     clearPendingProvisional();
+    m_staticFallbackGen = 0;
     m_fetchingFromSpicy = false;
     m_fetchingLrc = false;
     m_lrclibKey.clear();
@@ -2609,6 +2687,31 @@ void LrcApplet::onPipelineLookupFinished(quint64 generation)
     }
 }
 
+void LrcApplet::onPipelineStaticResolved(quint64 generation, const Lyrics &lyrics, const QString &providerId)
+{
+    if (generation != m_lookupGeneration || m_lyricsDiscarded || isCurrentTrackBlacklisted()
+        || m_manualCandidateSelected || m_lyrics.isUsable() || !lyrics.isStatic()) {
+        return;
+    }
+
+    m_staticFallbackGen = generation;
+    m_activeProviderId = providerId;
+    m_fromSpicy = false;
+    m_lyrics = lyrics;
+    ++m_lyricsRevision;
+    m_cachedProjectedLineIndex = -1;
+    m_cachedProjectedLine = ProjectedLine();
+    m_wordSynced = false;
+    m_wordCursor = 0;
+    m_missingReason = MissingReason::Unsynced;
+    setLineIndex(-1);
+    clearWordHighlight();
+    clearBacking();
+    setText(QString());
+    setActive(false);
+    Q_EMIT lyricsChanged();
+}
+
 void LrcApplet::onPipelineAllFailed(quint64 generation, MissingReason lastReason)
 {
     if (generation != m_lookupGeneration || m_lyricsDiscarded || isCurrentTrackBlacklisted() || m_manualCandidateSelected) {
@@ -2619,14 +2722,19 @@ void LrcApplet::onPipelineAllFailed(quint64 generation, MissingReason lastReason
     m_fetchingLrc = false;
     m_fetchingFromSpicy = false;
     m_missingReason = lastReason;
-    clearRenderedLyrics();
+    const bool keepStatic = (m_staticFallbackGen == generation && m_lyrics.isStatic());
+    if (!keepStatic) {
+        clearRenderedLyrics();
+    }
     updateSearchingLyricsState();
 
-    if (!QStandardPaths::findExecutable(QStringLiteral("lrc_tty")).isEmpty()) {
+    if (!keepStatic && !QStandardPaths::findExecutable(QStringLiteral("lrc_tty")).isEmpty()) {
         fetchLrcLyrics(false);
     } else {
         m_lyricsLookupDone = true;
-        storeSessionLyricsMissing(m_lastSearchRawMeta.title.isEmpty() ? currentTrackMetadata() : m_lastSearchRawMeta, lastReason);
+        if (!keepStatic) {
+            storeSessionLyricsMissing(m_lastSearchRawMeta.title.isEmpty() ? currentTrackMetadata() : m_lastSearchRawMeta, lastReason);
+        }
         if (m_playing && !m_pauseHidden) {
             m_wordTimer.start(kIdleTickMs);
         } else {
@@ -3514,7 +3622,14 @@ LrcApplet::ProjectedLine LrcApplet::projectLineForSeparateRendering(const LyricL
                     isBgChar[bgEnd] = true;
                 }
             } else {
-                if (line.text.at(bgStart - 1).isSpace() && line.text.at(bgEnd).isSpace()) {
+                const QChar nextCh = line.text.at(bgEnd);
+                const bool nextIsClosingPunct = (nextCh == QLatin1Char(',') || nextCh == QLatin1Char('.')
+                    || nextCh == QLatin1Char('!') || nextCh == QLatin1Char('?')
+                    || nextCh == QLatin1Char(';') || nextCh == QLatin1Char(':')
+                    || nextCh == QChar(0xFF0C) || nextCh == QChar(0x3002)
+                    || nextCh == QChar(0xFF01) || nextCh == QChar(0xFF1F)
+                    || nextCh == QChar(0xFF1B) || nextCh == QChar(0xFF1A));
+                if (line.text.at(bgStart - 1).isSpace() && (nextCh.isSpace() || nextIsClosingPunct)) {
                     isBgChar[bgStart - 1] = true;
                 }
             }
@@ -3576,8 +3691,15 @@ LrcApplet::ProjectedLine LrcApplet::projectLineForSeparateRendering(const LyricL
         const int s = qBound(0, firstGStart, len);
         const int e = qBound(s, lastGEnd, len);
         curPhrase.text = line.text.mid(s, e - s);
-        curPhrase.startMs = firstW.startMs;
-        curPhrase.endMs = lastW.endMs;
+        qint64 phraseStartMs = firstW.startMs;
+        qint64 phraseEndMs = firstW.endMs;
+        for (int wIdx : curPhraseWordIndices) {
+            const LyricWord &w = line.words.at(wIdx);
+            phraseStartMs = qMin(phraseStartMs, w.startMs);
+            phraseEndMs = qMax(phraseEndMs, w.endMs);
+        }
+        curPhrase.startMs = phraseStartMs;
+        curPhrase.endMs = phraseEndMs;
         curPhrase.wordOffsets.resize(numWords);
         for (int k = 0; k < numWords; ++k) {
             curPhrase.wordOffsets[k] = qMakePair(-1, -1);
@@ -3819,8 +3941,17 @@ void LrcApplet::updateWord()
                 currentStart = gStart + prefixOffset;
                 currentEnd = gEnd + prefixOffset;
                 const qint64 span = word.endMs - word.startMs;
-                progress = span > 0 ? static_cast<double>(m_positionMs - word.startMs) / static_cast<double>(span) : 0.0;
-                progress = qBound(0.0, progress, 1.0);
+                const double sylProg = span > 0
+                    ? qBound(0.0, static_cast<double>(m_positionMs - word.startMs) / static_cast<double>(span), 1.0)
+                    : (m_positionMs >= word.startMs ? 1.0 : 0.0);
+                const int groupLen = gEnd - gStart;
+                if (groupLen > 0 && word.textEnd > word.textStart && word.textStart >= gStart && word.textEnd <= gEnd) {
+                    const double relStart = static_cast<double>(word.textStart - gStart);
+                    const double relLen = static_cast<double>(word.textEnd - word.textStart);
+                    progress = qBound(0.0, (relStart + relLen * sylProg) / static_cast<double>(groupLen), 1.0);
+                } else {
+                    progress = sylProg;
+                }
             }
 
             qint64 maxWordEndMs = -1;
@@ -3842,6 +3973,8 @@ void LrcApplet::updateWord()
         const bool backingDiff = (!m_backingText.isEmpty() || m_backingWordStart != 0 || m_backingWordEnd != 0 || m_backingSungEnd != 0);
         const bool activeDiff = !m_active;
 
+        const bool smoothFillActive = (m_wordStyle == 5);
+        const bool progressDiff = smoothFillActive && (qAbs(progress - m_wordProgress) >= 0.005);
         if (lineChanged) {
             m_wordCursor = 0;
         }
@@ -3858,17 +3991,22 @@ void LrcApplet::updateWord()
         m_backingWordEnd = 0;
         m_backingSungEnd = 0;
 
-        if (activeDiff) {
-            Q_EMIT activeChanged();
+        if (textDiff || lineChanged) {
+            Q_EMIT textChanged();
         }
         if (backingDiff) {
             Q_EMIT backingChanged();
         }
-        if (textDiff || lineChanged) {
-            Q_EMIT textChanged();
-        }
         if (wordDiff || lineChanged) {
             Q_EMIT wordChanged();
+        }
+        if (progressDiff || wordDiff || lineChanged) {
+            if (smoothFillActive) {
+                Q_EMIT wordProgressChanged();
+            }
+        }
+        if (activeDiff) {
+            Q_EMIT activeChanged();
         }
         if (lineChanged) {
             Q_EMIT lineIndexChanged();
@@ -3922,9 +4060,20 @@ void LrcApplet::updateWord()
                     currentStart = offsets.first + prefixOffset;
                     currentEnd = offsets.second + prefixOffset;
                     const LyricWord &w = mainLine.words.at(activeMainIdx);
+                    const int gStart = (w.groupStart >= 0) ? w.groupStart : w.textStart;
+                    const int gEnd = (w.groupEnd > gStart) ? w.groupEnd : ((w.textEnd > gStart) ? w.textEnd : gStart + w.text.length());
                     const qint64 span = w.endMs - w.startMs;
-                    progress = span > 0 ? static_cast<double>(m_positionMs - w.startMs) / static_cast<double>(span) : 0.0;
-                    progress = qBound(0.0, progress, 1.0);
+                    const double sylProg = span > 0
+                        ? qBound(0.0, static_cast<double>(m_positionMs - w.startMs) / static_cast<double>(span), 1.0)
+                        : (m_positionMs >= w.startMs ? 1.0 : 0.0);
+                    const int groupLen = gEnd - gStart;
+                    if (groupLen > 0 && w.textEnd > w.textStart && w.textStart >= gStart && w.textEnd <= gEnd) {
+                        const double relStart = static_cast<double>(w.textStart - gStart);
+                        const double relLen = static_cast<double>(w.textEnd - w.textStart);
+                        progress = qBound(0.0, (relStart + relLen * sylProg) / static_cast<double>(groupLen), 1.0);
+                    } else {
+                        progress = sylProg;
+                    }
                 }
             }
 
@@ -4051,6 +4200,8 @@ void LrcApplet::updateWord()
         const bool newActive = (!displayLine.isEmpty() || !newBackingText.isEmpty());
         const bool activeDiff = (m_active != newActive);
 
+        const bool smoothFillActive = (m_wordStyle == 5);
+        const bool progressDiff = smoothFillActive && (qAbs(progress - m_wordProgress) >= 0.005);
         if (lineChanged) {
             m_wordCursor = 0;
         }
@@ -4067,17 +4218,20 @@ void LrcApplet::updateWord()
         m_backingWordEnd = newBackingEnd;
         m_backingSungEnd = calculatedBackingSungEnd;
 
-        if (activeDiff) {
-            Q_EMIT activeChanged();
+        if (textDiff || lineChanged) {
+            Q_EMIT textChanged();
         }
         if (backingDiff || (lineChanged && !newBackingText.isEmpty())) {
             Q_EMIT backingChanged();
         }
-        if (textDiff || lineChanged) {
-            Q_EMIT textChanged();
-        }
         if (wordDiff || lineChanged) {
             Q_EMIT wordChanged();
+        }
+        if (smoothFillActive && (progressDiff || wordDiff || lineChanged)) {
+            Q_EMIT wordProgressChanged();
+        }
+        if (activeDiff) {
+            Q_EMIT activeChanged();
         }
         if (lineChanged) {
             Q_EMIT lineIndexChanged();
@@ -4161,8 +4315,8 @@ void LrcApplet::updateWord()
         m_backingSungEnd = calculatedBackingSungEnd;
         m_active = newActive;
 
-        if (activeDiff) {
-            Q_EMIT activeChanged();
+        if (backingDiff || (lineChanged && !newBackingText.isEmpty())) {
+            Q_EMIT backingChanged();
         }
         if (textDiff) {
             Q_EMIT textChanged();
@@ -4170,8 +4324,8 @@ void LrcApplet::updateWord()
         if (wordDiff) {
             Q_EMIT wordChanged();
         }
-        if (backingDiff || (lineChanged && !newBackingText.isEmpty())) {
-            Q_EMIT backingChanged();
+        if (activeDiff) {
+            Q_EMIT activeChanged();
         }
         if (lineChanged) {
             Q_EMIT lineIndexChanged();
@@ -4194,6 +4348,7 @@ void LrcApplet::setPlayer(const QString &player)
     }
     m_player = player;
     Q_EMIT playerChanged();
+    Q_EMIT availablePlayersChanged();
 }
 
 void LrcApplet::invalidatePlayerCandidates()
@@ -4435,6 +4590,23 @@ void LrcApplet::sortCandidatesByScore()
             }
         }
     }
+
+    if (!m_manualSelectedPlayer.isEmpty()) {
+        const int manualIdx = m_candidates.indexOf(m_manualSelectedPlayer);
+        if (manualIdx >= 0) {
+            if (manualIdx > 0) {
+                m_candidates.move(manualIdx, 0);
+            }
+            Q_EMIT availablePlayersChanged();
+            if (m_player == m_manualSelectedPlayer) {
+                return;
+            }
+        } else {
+            m_manualSelectedPlayer.clear();
+        }
+    }
+
+    Q_EMIT availablePlayersChanged();
 
     // Where in the list to continue, and whether to jump to the top of it.
     //
@@ -5268,7 +5440,7 @@ void LrcApplet::onRememberedMatchFinished(const Lyrics &lyrics, const QString &p
 bool LrcApplet::applyCandidateLyrics(const Lyrics &lyrics, const QString &providerId, const QString &candidateId)
 {
     if (m_candidateLookupGeneration != m_lookupGeneration || m_lyricsDiscarded || isCurrentTrackBlacklisted()
-        || !lyrics.isUsable() || !m_pipeline->isProviderEnabled(providerId)) {
+        || !lyrics.hasReadableText() || !m_pipeline->isProviderEnabled(providerId)) {
         return false;
     }
 
@@ -5329,6 +5501,18 @@ bool LrcApplet::applyCandidateLyrics(const Lyrics &lyrics, const QString &provid
         }
     } else {
         m_expiryTimer.stop();
+    }
+
+    if (m_lyrics.isStatic()) {
+        m_missingReason = MissingReason::Unsynced;
+        setLineIndex(-1);
+        clearWordHighlight();
+        clearBacking();
+        setText(QString());
+        setActive(false);
+        m_wordTimer.stop();
+        Q_EMIT lyricsChanged();
+        return true;
     }
 
     requestFreshPosition();

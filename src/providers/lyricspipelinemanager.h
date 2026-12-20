@@ -72,11 +72,13 @@ public:
 
 Q_SIGNALS:
     void lyricsResolved(quint64 generation, const Lyrics &lyrics, const QString &providerId);
+    void staticLyricsResolved(quint64 generation, const Lyrics &lyrics, const QString &providerId);
     void allFailed(quint64 generation, MissingReason lastReason);
     void lookupFinished(quint64 generation);
 
 private Q_SLOTS:
     void onProviderLoaded(quint64 generation, const Lyrics &lyrics, const QString &providerId);
+    void onProviderStaticAvailable(quint64 generation, const Lyrics &lyrics, const QString &providerId);
     void onProviderFailed(quint64 generation, MissingReason reason, const QString &providerId);
     void onLookupDeadline();
 
@@ -116,6 +118,10 @@ private:
     LyricsType m_bestQuality = LyricsType::None;
     int m_bestPriority = -1;
     QString m_bestProviderId;
+
+    Lyrics m_bestStaticLyrics;
+    int m_bestStaticPriority = -1;
+    QString m_bestStaticProviderId;
 
     bool m_isLookupActive = false;
     bool m_pumping = false;

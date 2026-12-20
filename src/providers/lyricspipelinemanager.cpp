@@ -34,6 +34,7 @@ void LyricsPipelineManager::registerProvider(LyricsProvider *provider)
     }
     m_providers.append(provider);
     connect(provider, &LyricsProvider::lyricsLoaded, this, &LyricsPipelineManager::onProviderLoaded);
+    connect(provider, &LyricsProvider::staticLyricsAvailable, this, &LyricsPipelineManager::onProviderStaticAvailable);
     connect(provider, &LyricsProvider::lyricsFailed, this, &LyricsPipelineManager::onProviderFailed);
 
     if (!m_providerOrder.contains(provider->id())) {
@@ -170,6 +171,9 @@ void LyricsPipelineManager::requestLyrics(const TrackMetadata &meta, quint64 gen
     m_bestQuality = LyricsType::None;
     m_bestPriority = -1;
     m_bestProviderId.clear();
+    m_bestStaticLyrics = Lyrics();
+    m_bestStaticPriority = -1;
+    m_bestStaticProviderId.clear();
 
     m_searchVariants = generateSearchVariants(meta);
     m_currentVariantIndex = 0;
@@ -292,6 +296,9 @@ void LyricsPipelineManager::cancel()
     m_bestQuality = LyricsType::None;
     m_bestPriority = -1;
     m_bestProviderId.clear();
+    m_bestStaticLyrics = Lyrics();
+    m_bestStaticPriority = -1;
+    m_bestStaticProviderId.clear();
     m_lastReason = MissingReason::NotFound;
 }
 
@@ -385,8 +392,19 @@ void LyricsPipelineManager::finishLookup()
         selected.rejectionReason.clear();
     }
 
+    const Lyrics staticFallback = m_bestStaticLyrics;
+    const QString staticProviderId = m_bestStaticProviderId;
+    m_bestStaticLyrics = Lyrics();
+    m_bestStaticPriority = -1;
+    m_bestStaticProviderId.clear();
+
     if (!hadResult) {
-        Q_EMIT allFailed(gen, lastReason);
+        if (staticFallback.isStatic() && !staticProviderId.isEmpty()) {
+            Q_EMIT staticLyricsResolved(gen, staticFallback, staticProviderId);
+        }
+        if (gen == m_currentGeneration) {
+            Q_EMIT allFailed(gen, lastReason);
+        }
     }
     if (gen == m_currentGeneration) {
         Q_EMIT lookupFinished(gen);
@@ -588,6 +606,28 @@ void LyricsPipelineManager::onProviderLoaded(quint64 generation, const Lyrics &l
     }
 
     pumpQueue();
+}
+
+void LyricsPipelineManager::onProviderStaticAvailable(quint64 generation, const Lyrics &lyrics, const QString &providerId)
+{
+    if (generation != m_currentGeneration || !m_isLookupActive || !lyrics.isStatic()) {
+        return;
+    }
+    int candPrio = -1;
+    for (const auto &cand : m_candidates) {
+        if (cand.provider && cand.provider->id() == providerId) {
+            candPrio = cand.priority;
+            break;
+        }
+    }
+    if (candPrio < 0) {
+        return;
+    }
+    if (!m_bestStaticLyrics.isStatic() || candPrio < m_bestStaticPriority) {
+        m_bestStaticLyrics = lyrics;
+        m_bestStaticPriority = candPrio;
+        m_bestStaticProviderId = providerId;
+    }
 }
 
 void LyricsPipelineManager::onProviderFailed(quint64 generation, MissingReason reason, const QString &providerId)

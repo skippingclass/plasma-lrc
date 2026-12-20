@@ -29,6 +29,9 @@
 #include "kugouprovider.h"
 #include "qqmusicprovider.h"
 #include "unisonprovider.h"
+#include "krcparser.h"
+#include "ttmlparser.h"
+#include "lyricselection.h"
 
 class FakeSettingsProvider : public LyricsProvider
 {
@@ -4006,6 +4009,279 @@ public:
             holdWidget.applyPlayerProperties({{QStringLiteral("PlaybackStatus"), QStringLiteral("Playing")}}, {});
             check("v1.11.2: pause-hidden resume defers reveal until position arrives",
                   holdWidget.m_pendingUnpauseReveal && holdWidget.isPauseHidden());
+        }
+
+        // KuGou KRC inline backing vocals with zero-duration standalone brackets and trailing comma
+        {
+            const QString kugouKrc = QStringLiteral(
+                "[29950,3580]<0,210,0>It's<210,0,0> <210,510,0>goin'<720,0,0> <720,270,0>up<990,0,0> "
+                "<990,0,0>(<990,140,0>It's<1130,0,0> <1130,190,0>goin'<1320,0,0> <1320,40,0>up<1360,0,0>)"
+                "<1360,0,0>,<1360,10,0> <1370,200,0>it's<1570,0,0> <1570,510,0>goin'<2080,0,0> <2080,210,0>up"
+                "<2290,0,0>,<2290,0,0> <2290,150,0>it's<2440,10,0> <2450,440,0>goin'<2890,10,0> <2900,330,0>down<3230,0,0> "
+                "<3230,0,0>(<3230,160,0>It's<3390,0,0> <3390,170,0>goin'<3560,0,0> <3560,20,0>up<3580,0,0>)\n");
+            const QString ttml = KrcParser::toTtml(kugouKrc);
+            Lyrics kugouLyrics;
+            const bool parsed = TtmlParser::parseTtml(ttml, &kugouLyrics);
+            check("kugou bg projection: parsed KRC->TTML", parsed && kugouLyrics.lines.size() == 1);
+            if (parsed && kugouLyrics.lines.size() == 1) {
+                const LyricLine &line = kugouLyrics.lines.first();
+                const auto projected = LrcApplet::projectLineForSeparateRendering(line);
+                check("kugou bg projection: mainText preserves comma without stray space",
+                      projected.mainText == QStringLiteral("It's goin' up, it's goin' up, it's goin' down"));
+                check("kugou bg projection: 2 distinct backing phrases", projected.bgPhrases.size() == 2);
+                if (projected.bgPhrases.size() == 2) {
+                    check("kugou bg projection: first phrase has clean text and endMs (not line end)",
+                          projected.bgPhrases[0].text == QStringLiteral("(It's goin' up)")
+                              && projected.bgPhrases[0].startMs == 30940
+                              && projected.bgPhrases[0].endMs == 31310);
+                    check("kugou bg projection: second phrase has clean text and bounds",
+                          projected.bgPhrases[1].text == QStringLiteral("(It's goin' up)")
+                              && projected.bgPhrases[1].startMs == 33180
+                              && projected.bgPhrases[1].endMs == 33530);
+                }
+                // During main-only middle section (31700ms), first ')' must NOT stay active
+                check("kugou bg projection: no phantom active bg word during main middle section",
+                      LyricSelection::wordAt(line, 31700, LyricSelection::Voice::Background, 0) == -1);
+                // During second bg phrase (33350ms), active bg word must belong to second phrase (backgroundGroup == 1)
+                const int activeBg2 = LyricSelection::wordAt(line, 33350, LyricSelection::Voice::Background, 0);
+                check("kugou bg projection: second phrase activates cleanly",
+                      activeBg2 >= 0 && line.words.at(activeBg2).backgroundGroup == 1
+                          && line.words.at(activeBg2).text == QStringLiteral("goin'"));
+            }
+        }
+
+        // v1.12 features: static fallback readability, export .lrc/.txt + Spicy block, nudgeSongOffset, QML validation
+        {
+            LrcApplet featWidget(nullptr, KPluginMetaData(), {});
+            featWidget.m_trackTitle = QStringLiteral("Demo Song");
+            featWidget.m_trackArtist = QStringLiteral("Demo Artist");
+            featWidget.m_trackLengthUs = 180000000;
+            featWidget.updateSongContext();
+
+            // 1. Static lyrics fallback keeps hasLyrics=false, hasReadableLyrics=true, survives onPipelineAllFailed
+            Lyrics staticLyr;
+            LrcParser::parsePlainText(QStringLiteral("Plain line A\nPlain line B"), &staticLyr);
+            staticLyr.attribution = QStringLiteral("lrclib");
+            const quint64 staticGen = ++featWidget.m_lookupGeneration;
+            featWidget.onPipelineStaticResolved(staticGen, staticLyr, QStringLiteral("lrclib"));
+            featWidget.onPipelineAllFailed(staticGen, MissingReason::Unsynced);
+            check("v1.12 static: hasLyrics is false for static lyrics", !featWidget.hasLyrics());
+            check("v1.12 static: isStaticLyrics and hasReadableLyrics are true",
+                  featWidget.isStaticLyrics() && featWidget.hasReadableLyrics());
+            check("v1.12 static: fullLyrics returns readable plain lines",
+                  featWidget.fullLyrics() == QStringLiteral("Plain line A\nPlain line B"));
+
+            // 2. Export static to .txt
+            QTemporaryDir exportDir;
+            const QUrl txtUrl = QUrl::fromLocalFile(exportDir.path() + QStringLiteral("/out.txt"));
+            check("v1.12 export: static .txt export succeeds", featWidget.exportLyricsToFile(txtUrl, 0).isEmpty());
+            QFile txtFile(txtUrl.toLocalFile());
+            check("v1.12 export: static .txt content matches",
+                  txtFile.open(QIODevice::ReadOnly) && QString::fromUtf8(txtFile.readAll()).trimmed() == QStringLiteral("Plain line A\nPlain line B"));
+
+            // 3. Timed lyrics export .lrc + Spicy block + nudgeSongOffset
+            Lyrics timedLyr;
+            timedLyr.type = LyricsType::Line;
+            LyricLine l0;
+            l0.text = QStringLiteral("Hello world");
+            l0.startMs = 2000;
+            l0.endMs = 5000;
+            timedLyr.lines = {l0};
+            featWidget.m_lyrics = timedLyr;
+            featWidget.m_fromSpicy = false;
+            featWidget.m_lineIndex = 0;
+
+            const QUrl lrcUrl = QUrl::fromLocalFile(exportDir.path() + QStringLiteral("/out.lrc"));
+            check("v1.12 export: timed .lrc export with +500ms offset succeeds",
+                  featWidget.exportLyricsToFile(lrcUrl, 500).isEmpty());
+            QFile lrcFile(lrcUrl.toLocalFile());
+            const QString lrcSaved = lrcFile.open(QIODevice::ReadOnly) ? QString::fromUtf8(lrcFile.readAll()) : QString();
+            check("v1.12 export: .lrc contains shifted [00:02.50] timestamp",
+                  lrcSaved.contains(QStringLiteral("[00:02.50]Hello world")));
+
+            featWidget.m_fromSpicy = true;
+            check("v1.12 export: Spicy Lyrics export is blocked per ToS",
+                  !featWidget.exportLyricsToFile(lrcUrl, 0).isEmpty());
+            featWidget.m_fromSpicy = false;
+
+            const int nudged = featWidget.nudgeSongOffset(150);
+            check("v1.12 offset: nudgeSongOffset updates songLyricOffset",
+                  nudged == 150 && featWidget.songLyricOffset() == 150);
+
+            // 4. QML compilation verification for updated UI files
+            QQmlEngine qmlEngine;
+            KLocalizedContext locCtx(&qmlEngine);
+            qmlEngine.rootContext()->setContextObject(&locCtx);
+            const QStringList qmlFiles = {
+                QStringLiteral(SOURCE_DIR "/contents/ui/configAppearance.qml"),
+                QStringLiteral(SOURCE_DIR "/contents/ui/configLyrics.qml"),
+                QStringLiteral(SOURCE_DIR "/contents/ui/LyricPopup.qml"),
+                QStringLiteral(SOURCE_DIR "/contents/ui/SongLyricsWindow.qml")
+            };
+            for (const QString &qmlPath : qmlFiles) {
+                QQmlComponent comp(&qmlEngine, QUrl::fromLocalFile(qmlPath));
+                check(QStringLiteral("v1.12 qml compile: %1").arg(QFileInfo(qmlPath).fileName()).toUtf8().constData(),
+                      comp.status() == QQmlComponent::Ready);
+                if (comp.status() != QQmlComponent::Ready) {
+                    std::fprintf(stderr, "QML error in %s: %s\n", qPrintable(qmlPath), qPrintable(comp.errorString()));
+                }
+            }
+
+            // 5. Magnolia lrc.red regression: line after instrumental break with inline x-bg backing vocals
+            //    must display both main lyric and backing vocals (not backing-only) with fadeTransition enabled.
+            {
+                LrcApplet magWidget(nullptr, KPluginMetaData(), {});
+                magWidget.m_showBackingVocals = true;
+                magWidget.m_fadeTransition = true;
+                magWidget.m_wordStyle = 5;
+                magWidget.m_positionValid = true;
+                magWidget.m_positionClock.invalidate();
+
+                const QByteArray magnoliaTtml = R"xml(
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:lrc="http://lrc.red/lyric-ttml-internal" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" lrc:timing="Word" xml:lang="en">
+  <body dur="3:01.812">
+    <div begin="0.000" end="1.749"><p begin="0.000" end="1.749" lrc:key="L1"><span begin="0.000" end="0.425">Yo</span> <span begin="0.425" end="0.820">Pi'erre,</span> <span begin="0.820" end="0.927">you</span> <span begin="0.927" end="1.117">wanna</span> <span begin="1.117" end="1.260">come</span> <span begin="1.260" end="1.397">out</span> <span begin="1.397" end="1.749">here?</span></p></div>
+    <div begin="5.641" end="11.962">
+      <p begin="5.641" end="8.938" lrc:key="L2"><span begin="5.641" end="5.854">In</span> <span begin="5.854" end="6.022">New</span> <span begin="6.022" end="6.222">York</span> <span begin="6.222" end="6.393">I</span> <span begin="6.393" end="6.683">Milly</span> <span begin="6.683" end="7.148">Rock,</span> <span begin="7.422" end="7.609">hide</span> <span begin="7.609" end="7.790">it</span> <span begin="7.790" end="7.974">in</span> <span begin="7.974" end="8.158">my</span> <span begin="8.158" end="8.572">sock</span> <span ttm:role="x-bg"><span begin="7.065" end="7.401">(Rock,</span> <span begin="8.461" end="8.938">sock)</span></span></p>
+      <p begin="8.938" end="11.962" lrc:key="L3"><span begin="8.938" end="9.289">Runnin'</span> <span begin="9.289" end="9.438">from</span> <span begin="9.438" end="9.654">an</span> <span begin="9.654" end="10.005">opp,</span> <span begin="10.388" end="10.638">then</span> <span begin="10.638" end="10.806">I</span> <span begin="10.806" end="10.990">shoot</span> <span begin="10.990" end="11.174">at</span> <span begin="11.174" end="11.557">opp</span> <span ttm:role="x-bg"><span begin="10.079" end="10.453">(Opp,</span> <span begin="11.506" end="11.962">opp)</span></span></p>
+    </div>
+  </body>
+</tt>)xml";
+                Lyrics magLyrics;
+                check("magnolia regression: TTML parsed", TtmlParser::parseTtml(magnoliaTtml, &magLyrics) && magLyrics.lines.size() == 3);
+                magWidget.m_lyrics = magLyrics;
+                magWidget.m_wordSynced = true;
+
+                QStringList signalOrder;
+                QObject::connect(&magWidget, &LrcApplet::textChanged, [&]() { signalOrder << QStringLiteral("text"); });
+                QObject::connect(&magWidget, &LrcApplet::backingChanged, [&]() { signalOrder << QStringLiteral("backing"); });
+                QObject::connect(&magWidget, &LrcApplet::activeChanged, [&]() { signalOrder << QStringLiteral("active"); });
+                QObject::connect(&magWidget, &LrcApplet::lineIndexChanged, [&]() { signalOrder << QStringLiteral("lineIndex"); });
+
+                QQmlEngine magEngine;
+                magEngine.rootContext()->setContextProperty(QStringLiteral("Plasmoid"), &magWidget);
+                QQmlComponent magComp(&magEngine);
+                magComp.setData(QByteArrayLiteral(R"qml(
+                    import QtQuick
+                    Item {
+                        id: root
+                        readonly property string lyricText: Plasmoid.text
+                        readonly property bool showBackingVocals: Plasmoid.showBackingVocals
+                        readonly property string backingText: (showBackingVocals && Plasmoid.backingText) ? Plasmoid.backingText : ""
+                        readonly property bool hasPrimaryLyrics: !Plasmoid.pauseHidden && Plasmoid.active && lyricText.length > 0
+                        readonly property bool hasBackingLyrics: !Plasmoid.pauseHidden && Plasmoid.active && showBackingVocals && backingText.length > 0
+                        readonly property bool hasLyrics: hasPrimaryLyrics || hasBackingLyrics
+
+                        property string displayedLyric: ""
+                        property string displayedBacking: ""
+                        property int displayedLineIndex: -1
+                        property bool lineFadeTriggered: false
+
+                        function syncDisplayedState() {
+                            root.displayedLyric = Plasmoid.text ? Plasmoid.text : "";
+                            root.displayedBacking = (root.showBackingVocals && Plasmoid.backingText) ? Plasmoid.backingText : "";
+                            root.displayedLineIndex = Plasmoid.lineIndex;
+                        }
+                        function clearDisplayedState() {
+                            root.displayedLyric = "";
+                            root.displayedBacking = "";
+                            root.displayedLineIndex = -1;
+                        }
+
+                        Connections {
+                            target: Plasmoid
+                            function onLineIndexChanged() {
+                                if (Plasmoid.lineIndex < 0) {
+                                    root.clearDisplayedState();
+                                    return;
+                                }
+                                if (Plasmoid.lineIndex === root.displayedLineIndex) {
+                                    return;
+                                }
+                                const hadDisplayedContent = (root.displayedLyric.length > 0 || root.displayedBacking.length > 0);
+                                const hasNewContent = (root.lyricText.length > 0 || root.backingText.length > 0);
+                                if (!Plasmoid.fadeTransition || !root.hasLyrics || !hasNewContent) {
+                                    root.syncDisplayedState();
+                                } else if (!hadDisplayedContent) {
+                                    root.syncDisplayedState();
+                                } else {
+                                    root.lineFadeTriggered = true;
+                                }
+                            }
+                        }
+
+                        Connections {
+                            target: root
+                            function onLyricTextChanged() {
+                                if (!Plasmoid.active || !Plasmoid.fadeTransition) {
+                                    root.syncDisplayedState();
+                                } else if (root.displayedLineIndex >= 0
+                                    && Plasmoid.lineIndex === root.displayedLineIndex
+                                    && root.displayedLyric !== root.lyricText) {
+                                    root.syncDisplayedState();
+                                }
+                            }
+                            function onBackingTextChanged() {
+                                if (Plasmoid.fadeTransition && root.displayedLineIndex >= 0 && Plasmoid.lineIndex !== root.displayedLineIndex) {
+                                    return;
+                                }
+                                root.displayedBacking = root.backingText;
+                            }
+                            function onHasLyricsChanged() {
+                                if (!root.hasLyrics) {
+                                    root.clearDisplayedState();
+                                } else {
+                                    root.syncDisplayedState();
+                                }
+                            }
+                        }
+                    }
+                )qml"), QUrl());
+                QScopedPointer<QObject> magRoot(magComp.create());
+                check("magnolia regression: QML harness created", !magRoot.isNull());
+
+                if (magRoot) {
+                    // L1 active
+                    magWidget.m_positionBaseMs = 500;
+                    magWidget.updateWord();
+                    check("magnolia regression: L1 displayed",
+                          magRoot->property("displayedLyric").toString() == QStringLiteral("Yo Pi'erre, you wanna come out here?")
+                              && magRoot->property("displayedBacking").toString().isEmpty());
+
+                    // Instrumental break (3.89s gap >= 2.5s; at 3500ms >= 1749 + 1200 display clears)
+                    magWidget.m_positionBaseMs = 3500;
+                    magWidget.updateWord();
+                    check("magnolia regression: break clears display",
+                          !magWidget.m_active
+                              && magRoot->property("displayedLyric").toString().isEmpty()
+                              && magRoot->property("displayedBacking").toString().isEmpty());
+
+                    // L2 starts after break with both main lyric and inline x-bg backing vocals
+                    signalOrder.clear();
+                    magWidget.m_positionBaseMs = 5800;
+                    magWidget.updateWord();
+                    const int textSigIdx = signalOrder.indexOf(QStringLiteral("text"));
+                    const int backingSigIdx = signalOrder.indexOf(QStringLiteral("backing"));
+                    const int activeSigIdx = signalOrder.indexOf(QStringLiteral("active"));
+                    const int lineSigIdx = signalOrder.indexOf(QStringLiteral("lineIndex"));
+                    check("magnolia regression: text/backing emitted before active/lineIndex",
+                          textSigIdx >= 0 && backingSigIdx >= 0 && activeSigIdx >= 0 && lineSigIdx >= 0
+                              && textSigIdx < activeSigIdx && backingSigIdx < activeSigIdx && activeSigIdx < lineSigIdx);
+                    check("magnolia regression: L2 shows BOTH main lyric and backing vocals after break",
+                          magRoot->property("displayedLyric").toString() == QStringLiteral("In New York I Milly Rock, hide it in my sock")
+                              && magRoot->property("displayedBacking").toString() == QStringLiteral("(Rock, sock)")
+                              && magRoot->property("displayedLineIndex").toInt() == 1);
+
+                    // L2 -> L3 normal fade transition does not leak L3 text/backing before fade midpoint
+                    magRoot->setProperty("lineFadeTriggered", false);
+                    magWidget.m_positionBaseMs = 9100;
+                    magWidget.updateWord();
+                    check("magnolia regression: L2->L3 keeps L2 during fade-out and triggers fade animation",
+                          magRoot->property("lineFadeTriggered").toBool()
+                              && magRoot->property("displayedLyric").toString() == QStringLiteral("In New York I Milly Rock, hide it in my sock")
+                              && magRoot->property("displayedBacking").toString() == QStringLiteral("(Rock, sock)"));
+                }
+            }
         }
 
         widget.m_watchedService.clear();

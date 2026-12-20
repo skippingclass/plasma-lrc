@@ -139,7 +139,10 @@ bool parseLrc(const QString &lrcText, Lyrics *lyrics, qint64 trackDurationMs, bo
     }
 
     if (rawLines.isEmpty()) {
-        lyrics->type = LyricsType::Static;
+        parsePlainText(lrcText, lyrics, outLimitExceeded);
+        if (lyrics->type != LyricsType::Static && (!outLimitExceeded || !*outLimitExceeded)) {
+            lyrics->type = LyricsType::Static;
+        }
         return false;
     }
 
@@ -152,7 +155,10 @@ bool parseLrc(const QString &lrcText, Lyrics *lyrics, qint64 trackDurationMs, bo
             }
         }
         if (!hasAdvancingTimestamps) {
-            lyrics->type = LyricsType::Static;
+            parsePlainText(lrcText, lyrics, outLimitExceeded);
+            if (lyrics->type != LyricsType::Static && (!outLimitExceeded || !*outLimitExceeded)) {
+                lyrics->type = LyricsType::Static;
+            }
             return false;
         }
     }
@@ -211,6 +217,78 @@ bool parseLrc(const QString &lrcText, Lyrics *lyrics, qint64 trackDurationMs, bo
     }
 
     lyrics->type = LyricsType::Line;
+    return true;
+}
+
+bool parsePlainText(const QString &plainText, Lyrics *lyrics, bool *outLimitExceeded)
+{
+    if (outLimitExceeded) {
+        *outLimitExceeded = false;
+    }
+    if (!lyrics) {
+        return false;
+    }
+
+    if (!LyricsLimits::checkDecodedSize(plainText.size() * sizeof(QChar))) {
+        if (outLimitExceeded) {
+            *outLimitExceeded = true;
+        }
+        lyrics->lines.clear();
+        lyrics->type = LyricsType::None;
+        return false;
+    }
+
+    lyrics->lines.clear();
+    lyrics->type = LyricsType::None;
+
+    if (plainText.trimmed().isEmpty()) {
+        return false;
+    }
+
+    int inputLineCount = 0;
+    for (QStringView rawInput : QStringView(plainText).tokenize(QLatin1Char('\n'))) {
+        if (++inputLineCount > LyricsLimits::kMaxLines || !LyricsLimits::checkLineLength(rawInput.size())) {
+            lyrics->lines.clear();
+            lyrics->type = LyricsType::None;
+            if (outLimitExceeded) {
+                *outLimitExceeded = true;
+            }
+            return false;
+        }
+        const QStringView trimmed = rawInput.trimmed();
+        if (trimmed.isEmpty()) {
+            continue;
+        }
+        if (s_metaRegex.matchView(trimmed).hasMatch()) {
+            continue;
+        }
+        QString cleaned = trimmed.toString();
+        cleaned.remove(s_timestampRegex);
+        cleaned = cleaned.trimmed();
+        if (cleaned.isEmpty() || TtmlParser::isCreditOrNotice(cleaned)) {
+            continue;
+        }
+        LyricLine line;
+        line.text = cleaned;
+        line.startMs = 0;
+        line.endMs = 0;
+        lyrics->lines.append(line);
+    }
+
+    if (lyrics->lines.isEmpty()) {
+        return false;
+    }
+
+    if (!LyricsLimits::validateLyricsLimits(*lyrics)) {
+        lyrics->lines.clear();
+        lyrics->type = LyricsType::None;
+        if (outLimitExceeded) {
+            *outLimitExceeded = true;
+        }
+        return false;
+    }
+
+    lyrics->type = LyricsType::Static;
     return true;
 }
 }

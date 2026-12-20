@@ -217,6 +217,7 @@ bool parseTtml(const QString &ttmlContent, Lyrics *lyrics, qint64 trackDurationM
 
     QXmlStreamReader xml(ttmlContent);
     QVector<LyricLine> parsedLines;
+    QVector<QVector<bool>> parsedWordHasExplicitEnd;
     bool hasAnyWordTimings = false;
     bool isExplicitlyUnsynced = false;
     int timedLinesCount = 0;
@@ -227,6 +228,7 @@ bool parseTtml(const QString &ttmlContent, Lyrics *lyrics, qint64 trackDurationM
         QString text;
         qint64 startMs = -1;
         qint64 endMs = -1;
+        bool hasEnd = false;
         bool isBackground = false;
         int backgroundGroup = -1;
     };
@@ -325,6 +327,7 @@ bool parseTtml(const QString &ttmlContent, Lyrics *lyrics, qint64 trackDurationM
                                 c.text = spanContent;
                                 c.startMs = spanBegin;
                                 c.endMs = hasEnd ? spanEnd : -1;
+                                c.hasEnd = hasEnd;
                                 c.isBackground = isBg;
                                 c.backgroundGroup = bgGroup;
                                 chunks.append(c);
@@ -359,6 +362,7 @@ bool parseTtml(const QString &ttmlContent, Lyrics *lyrics, qint64 trackDurationM
                                 c.text = text;
                                 c.startMs = ctx.begin;
                                 c.endMs = ctx.end;
+                                c.hasEnd = (ctx.end >= 0);
                                 c.isBackground = ctx.isBackground;
                                 c.backgroundGroup = ctx.backgroundGroup;
                                 chunks.append(c);
@@ -394,6 +398,7 @@ bool parseTtml(const QString &ttmlContent, Lyrics *lyrics, qint64 trackDurationM
 
                 QString built;
                 bool pendingSpace = false;
+                QVector<bool> wordHasExplicitEnd;
 
                 for (int i = 0; i < chunks.size(); ++i) {
                     const TtmlChunk &c = chunks.at(i);
@@ -434,6 +439,7 @@ bool parseTtml(const QString &ttmlContent, Lyrics *lyrics, qint64 trackDurationM
                         w.isBackground = c.isBackground;
                         w.backgroundGroup = c.backgroundGroup;
                         line.words.append(w);
+                        wordHasExplicitEnd.append(c.hasEnd);
 
                         pendingSpace = (trailingWs > 0);
                     } else if (!c.text.trimmed().isEmpty()) {
@@ -478,6 +484,8 @@ bool parseTtml(const QString &ttmlContent, Lyrics *lyrics, qint64 trackDurationM
                             int groupEndIdx = i;
                             while (groupEndIdx + 1 < line.words.size()
                                    && line.words.at(groupEndIdx).textEnd == line.words.at(groupEndIdx + 1).textStart
+                                   && line.words.at(groupEndIdx).isBackground == line.words.at(groupEndIdx + 1).isBackground
+                                   && line.words.at(groupEndIdx).backgroundGroup == line.words.at(groupEndIdx + 1).backgroundGroup
                                    && !containsWideScript(line.words.at(groupEndIdx).text)) {
                                 ++groupEndIdx;
                             }
@@ -499,6 +507,7 @@ bool parseTtml(const QString &ttmlContent, Lyrics *lyrics, qint64 trackDurationM
                         ++timedLinesCount;
                     }
                     parsedLines.append(line);
+                    parsedWordHasExplicitEnd.append(wordHasExplicitEnd);
                 }
             }
         }
@@ -537,41 +546,62 @@ bool parseTtml(const QString &ttmlContent, Lyrics *lyrics, qint64 trackDurationM
         return false;
     }
 
-    // Sort lines by start time
-    std::stable_sort(parsedLines.begin(), parsedLines.end(), [](const LyricLine &a, const LyricLine &b) {
-        return a.startMs < b.startMs;
+    // Sort lines by start time while preserving per-word explicit-end metadata
+    struct IndexedLine {
+        LyricLine line;
+        QVector<bool> wordHasExplicitEnd;
+    };
+    QVector<IndexedLine> indexedLines;
+    indexedLines.reserve(parsedLines.size());
+    for (int i = 0; i < parsedLines.size(); ++i) {
+        indexedLines.append({std::move(parsedLines[i]), std::move(parsedWordHasExplicitEnd[i])});
+    }
+    std::stable_sort(indexedLines.begin(), indexedLines.end(), [](const IndexedLine &a, const IndexedLine &b) {
+        return a.line.startMs < b.line.startMs;
     });
 
-    if (trackDurationMs > 0 && parsedLines.last().startMs > trackDurationMs) {
+    if (trackDurationMs > 0 && indexedLines.last().line.startMs > trackDurationMs) {
         const qint64 allowedOverrun = (trackDurationMs / 100) * 15 + (trackDurationMs % 100) * 15 / 100;
-        if (parsedLines.last().startMs - trackDurationMs > allowedOverrun) {
+        if (indexedLines.last().line.startMs - trackDurationMs > allowedOverrun) {
             return false;
         }
     }
 
     // Ensure each line has a valid endMs
-    for (int i = 0; i < parsedLines.size(); ++i) {
-        LyricLine &line = parsedLines[i];
+    parsedLines.clear();
+    parsedLines.reserve(indexedLines.size());
+    for (int i = 0; i < indexedLines.size(); ++i) {
+        LyricLine &line = indexedLines[i].line;
+        const QVector<bool> &wordHasEnd = indexedLines[i].wordHasExplicitEnd;
         if (line.endMs <= line.startMs) {
-            if (i + 1 < parsedLines.size() && parsedLines.at(i + 1).startMs > line.startMs) {
-                line.endMs = parsedLines.at(i + 1).startMs;
+            if (i + 1 < indexedLines.size() && indexedLines.at(i + 1).line.startMs > line.startMs) {
+                line.endMs = indexedLines.at(i + 1).line.startMs;
             } else if (trackDurationMs > line.startMs) {
                 line.endMs = qMin(trackDurationMs, endWithFallbackSpan(line.startMs, 5000));
             } else {
                 line.endMs = endWithFallbackSpan(line.startMs, 3500);
             }
         }
-        // If line has words but words have missing endMs, fix them up
+        // If line has words with missing endMs, infer them without inflating explicit zero-duration tokens
         for (int w = 0; w < line.words.size(); ++w) {
             LyricWord &word = line.words[w];
-            if (word.endMs <= word.startMs) {
-                if (w + 1 < line.words.size() && line.words.at(w + 1).startMs > word.startMs) {
-                    word.endMs = line.words.at(w + 1).startMs;
+            const bool hasExplicitEnd = (w < wordHasEnd.size()) && wordHasEnd.at(w);
+            if (!hasExplicitEnd && word.endMs <= word.startMs) {
+                qint64 nextStart = -1;
+                for (int n = w + 1; n < line.words.size(); ++n) {
+                    if (line.words.at(n).startMs > word.startMs) {
+                        nextStart = line.words.at(n).startMs;
+                        break;
+                    }
+                }
+                if (nextStart > word.startMs) {
+                    word.endMs = nextStart;
                 } else {
                     word.endMs = qMax(word.startMs, line.endMs);
                 }
             }
         }
+        parsedLines.append(std::move(line));
     }
 
     lyrics->lines = parsedLines;

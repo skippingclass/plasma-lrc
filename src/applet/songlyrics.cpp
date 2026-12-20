@@ -218,3 +218,69 @@ void LrcApplet::removeImportedLyrics()
         retryLyricsSearch();
     }
 }
+
+int LrcApplet::nudgeSongOffset(int deltaMs)
+{
+    const int nextOffset = qBound(kMinOffsetMs, songLyricOffset() + deltaMs, kMaxOffsetMs);
+    if (!m_songKey.isEmpty()) {
+        rememberSongLyrics(m_songKey, nextOffset);
+    } else {
+        m_songOffsetMs = nextOffset;
+        Q_EMIT songPreferencesChanged();
+        updateWord();
+    }
+    return nextOffset;
+}
+
+QString LrcApplet::exportLyricsToFile(const QUrl &fileUrl, int offsetMs) const
+{
+    if (m_fromSpicy || isSpicyExpired()) {
+        return i18n("Exporting Spicy Lyrics is not permitted.");
+    }
+    if (!hasReadableLyrics()) {
+        return i18n("No lyrics are loaded to export.");
+    }
+    QString path = fileUrl.isLocalFile() ? fileUrl.toLocalFile() : fileUrl.toString();
+    if (path.trimmed().isEmpty()) {
+        return i18n("Choose a valid destination file.");
+    }
+
+    QStringList outLines;
+    if (m_lyrics.isStatic()) {
+        outLines.reserve(m_lyrics.lines.size());
+        for (const LyricLine &line : m_lyrics.lines) {
+            outLines.append(line.text);
+        }
+    } else {
+        if (!m_trackTitle.trimmed().isEmpty()) {
+            outLines.append(QStringLiteral("[ti:%1]").arg(m_trackTitle.trimmed()));
+        }
+        if (!m_trackArtist.trimmed().isEmpty()) {
+            outLines.append(QStringLiteral("[ar:%1]").arg(m_trackArtist.trimmed()));
+        }
+        if (!m_trackAlbum.trimmed().isEmpty()) {
+            outLines.append(QStringLiteral("[al:%1]").arg(m_trackAlbum.trimmed()));
+        }
+        for (const LyricLine &line : m_lyrics.lines) {
+            const qint64 shiftedMs = qMax<qint64>(0, line.startMs + offsetMs);
+            const qint64 mins = shiftedMs / 60000;
+            const qint64 secs = (shiftedMs % 60000) / 1000;
+            const qint64 cs = (shiftedMs % 1000) / 10;
+            outLines.append(QStringLiteral("[%1:%2.%3]%4")
+                                .arg(mins, 2, 10, QLatin1Char('0'))
+                                .arg(secs, 2, 10, QLatin1Char('0'))
+                                .arg(cs, 2, 10, QLatin1Char('0'))
+                                .arg(line.text));
+        }
+    }
+
+    const QByteArray payload = (outLines.join(QLatin1Char('\n')) + QLatin1Char('\n')).toUtf8();
+    QSaveFile file(path);
+    if (!QDir().mkpath(QFileInfo(path).absolutePath())
+        || !file.open(QIODevice::WriteOnly)
+        || file.write(payload) != payload.size()
+        || !file.commit()) {
+        return i18n("Could not write lyrics file.");
+    }
+    return {};
+}

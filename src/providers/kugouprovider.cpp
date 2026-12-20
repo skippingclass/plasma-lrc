@@ -314,6 +314,12 @@ void KugouProvider::handleDownloadReply(const QByteArray &data, bool isKrc)
         }
         const quint64 gen = m_currentGeneration;
         cancel();
+        if (lyrics.isStatic()) {
+            lyrics.attribution = QStringLiteral("KuGou (酷狗音乐)");
+            lyrics.attributionData.provider = QStringLiteral("KuGou");
+            lyrics.attributionData.providerUrl = QStringLiteral("https://www.kugou.com");
+            Q_EMIT staticLyricsAvailable(gen, lyrics, id());
+        }
         Q_EMIT lyricsFailed(gen, MissingReason::Unsynced, id());
         return;
     }
@@ -523,7 +529,7 @@ void KugouProvider::fetchCandidateLyrics(const QString &candidateId, quint64 fet
                 return;
             }
 
-            if (ok && lyrics.isUsable()) {
+            if ((ok && lyrics.isUsable()) || lyrics.isStatic()) {
                 lyrics.attribution = QStringLiteral("KuGou (酷狗音乐)");
                 lyrics.attributionData.provider = QStringLiteral("KuGou");
                 lyrics.attributionData.providerUrl = QStringLiteral("https://www.kugou.com");

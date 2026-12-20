@@ -343,6 +343,13 @@ void AmllProvider::handlePayload(const QByteArray &data, quint64 gen)
             failCurrent(MissingReason::SizeLimitExceeded, QStringLiteral("Lyrics exceed line or word limit"));
             return;
         }
+        if (lyrics.isStatic()) {
+            lyrics.attributionData.provider = QStringLiteral("AMLL TTML DB");
+            lyrics.attributionData.providerUrl = QStringLiteral("https://github.com/amll-dev/amll-ttml-db");
+            lyrics.attribution = QStringLiteral("AMLL TTML DB");
+            lyrics.attributionUrl = lyrics.attributionData.providerUrl;
+            Q_EMIT staticLyricsAvailable(gen, lyrics, id());
+        }
         failCurrent(MissingReason::Unsynced, QStringLiteral("No synchronized lyrics in TTML"), true);
         return;
     }

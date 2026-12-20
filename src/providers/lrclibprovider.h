@@ -50,6 +50,7 @@ public:
 
 private Q_SLOTS:
     void onLoaded(const QString &requestKey, const Lyrics &lyrics);
+    void onStaticLoaded(const QString &requestKey, const Lyrics &lyrics);
     void onMissing(const QString &requestKey, MissingReason reason);
 
 private:

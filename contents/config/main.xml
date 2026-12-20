@@ -123,10 +123,10 @@
         </entry>
 
         <entry name="wordStyle" type="Int">
-            <label>How the word being sung is marked: 0 is underline, 1 is bold, 2 is highlight color, 3 is none, 4 is sung words become white.</label>
+            <label>How the word being sung is marked: 0 is underline, 1 is bold, 2 is highlight color, 3 is none, 4 is sung words become white, 5 is smooth karaoke fill.</label>
             <default>1</default>
             <min>0</min>
-            <max>4</max>
+            <max>5</max>
         </entry>
 
         <entry name="pauseHideDelay" type="Int">
@@ -153,6 +153,13 @@
             <default>1</default>
             <min>0</min>
             <max>2</max>
+        </entry>
+
+        <entry name="wheelAction" type="Int">
+            <label>Mouse wheel action on panel: 0 for none, 1 for player volume, 2 for previous/next track, 3 for song offset (±50 ms).</label>
+            <default>0</default>
+            <min>0</min>
+            <max>3</max>
         </entry>
 
         <entry name="textAlignment" type="Int">
@@ -185,6 +192,18 @@
         <entry name="popupRoundedCorners" type="Bool">
             <label>Use rounded corners on the popup album cover.</label>
             <default>true</default>
+        </entry>
+
+        <entry name="panelFontFamily" type="String">
+            <label>Custom font family for panel lyrics (empty uses system default).</label>
+            <default></default>
+        </entry>
+
+        <entry name="panelFontScale" type="Int">
+            <label>Panel lyrics font size scale percentage (80-160).</label>
+            <default>100</default>
+            <min>80</min>
+            <max>160</max>
         </entry>
     </group>
 </kcfg>

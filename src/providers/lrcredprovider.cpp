@@ -711,6 +711,13 @@ void LrcRedProvider::handleFileReply(const QByteArray &data, bool isTtml)
     }
 
     if (!lyrics.isUsable() || lyrics.type == LyricsType::Static) {
+        if (lyrics.isStatic()) {
+            lyrics.attributionData.provider = QStringLiteral("lrc.red");
+            lyrics.attributionData.providerUrl = QStringLiteral("https://lrc.red");
+            lyrics.attribution = QStringLiteral("lrc.red");
+            lyrics.attributionUrl = lyrics.attributionData.providerUrl;
+            Q_EMIT staticLyricsAvailable(gen, lyrics, id());
+        }
         m_hadUnsyncedCandidate = true;
         tryNextCandidateOrFormat();
         return;

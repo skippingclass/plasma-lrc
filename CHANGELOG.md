@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.12.0 — 2026-12-20
+
+- Add **Smooth karaoke fill** (`wordStyle = 5`) in Appearance settings with VSync-synchronized left-to-right syllable sweep, continuous multi-syllable group progress, and aligned backing vocals, plus an animated live karaoke preview in the Appearance page.
+- Add **Panel font** and **Font scale** (80%–160%) customization in Appearance settings, and configurable **Mouse wheel** actions on the panel in Lyrics settings (player volume via MPRIS2, previous/next track, or ±50 ms per-song offset adjustment with HUD feedback).
+- Add **unsynced (plain/static) lyrics** fallback across providers (LRCLIB `plainLyrics`, local `.lrc`/`.txt`, NetEase, KuGou, QQ Music, lrc.red, AMLL, and `None`-synced matches in *Choose another match…*): static lyrics never preempt synchronized sources, keep the panel clean, and can be opened and read in *Open song lyrics…*.
+- Add **Export .lrc… / Export .txt…** in *Song lyrics* (applying the current song offset for timed exports; disabled for Spicy Lyrics per ToS).
+- Upgrade the panel popup with a clickable **MPRIS player switcher** menu on the player pill, a quick **Choose another match…** button, and uniform footer icon sizing.
+- Fix KuGou KRC / TTML backing vocal parsing and projection: preserve explicit zero-duration tokens (`(`, `)`, `,`) instead of stretching them to `line.endMs`, prevent `groupStart..groupEnd` from merging across `isBackground` / `backgroundGroup` boundaries (eliminating stray `),` artifacts), strip leading spaces before punctuation after removed inline backing vocals, and compute backing phrase bounds using min/max word timestamps.
+- Fix lines with backing vocals appearing after an intro or instrumental break rendering only backing vocals when fade transitions are enabled by emitting text/backing updates before `activeChanged`/`lineIndexChanged` and synchronizing `main.qml` directly from `Plasmoid` state.
+
 ## 1.11.2 — 2026-12-15
 
 - Eliminate initial lyric flicker by holding back provisional line-synced results for up to 350 ms when higher-priority or word-synced providers are still in flight (`LyricsPipelineManager::hasPotentialUpgrade`), smoothing initial appearance from empty in `main.qml` with a 75 ms fade-in, preserving `prevTrackLastPositionMs` across `nextTrack()`/`previousTrack()` with extended stale-position retries, and deferring pause-hidden reveal until fresh position arrives on resume.
